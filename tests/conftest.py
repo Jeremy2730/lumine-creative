@@ -2,14 +2,33 @@
 
 También ofrece ``tk_gc_on_main_thread``, un fixture opcional para las pruebas con
 ventana que lanzan tareas en segundo plano.
+
+Y aísla los datos de usuario: ninguna prueba puede leer ni escribir el historial de recientes real
+(``%APPDATA%\\LumineCreative``). La carpeta de datos se redirige con ``LUMINE_DATA_DIR`` a una
+carpeta temporal: una por ejecución (para los ``Settings()`` creados al importar un módulo de
+pruebas) y una nueva por prueba (fixture automático).
 """
+import atexit
 import gc
+import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+# Antes de importar ningún módulo de pruebas: un ``Settings()`` de nivel de módulo ya apunta aquí.
+_RUN_DATA_DIR = tempfile.mkdtemp(prefix="lumine_tests_data_")
+os.environ["LUMINE_DATA_DIR"] = _RUN_DATA_DIR
+atexit.register(shutil.rmtree, _RUN_DATA_DIR, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_user_data_dir(tmp_path_factory, monkeypatch):
+    monkeypatch.setenv("LUMINE_DATA_DIR", str(tmp_path_factory.mktemp("lumine_user_data")))
 
 
 @pytest.fixture

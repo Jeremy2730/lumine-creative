@@ -634,3 +634,48 @@ def test_the_displayed_image_and_resizing_keep_working_while_locked(big):
     assert model.fit_mode and model.viewport_size == (panel._canvas.winfo_width(), panel._canvas.winfo_height())
     panel.show(quadrants((3000, 2000)), keep_view=True)  # un resultado se sigue mostrando
     assert panel._photo is not None
+
+# ------------------------------------------------- barra de zoom sin imagen (etapa 2)
+def toolbar_is_shown(panel):
+    return panel._toolbar.winfo_manager() == "grid" and panel._toolbar.winfo_ismapped()
+
+
+def test_zoom_toolbar_is_hidden_and_takes_no_space_without_an_image(env):
+    panel = env.panel
+    assert panel._toolbar.winfo_manager() == ""  # ni siquiera gestionada por grid
+    assert not any(b.winfo_ismapped() for b in panel._buttons) and not panel._zoom_label.winfo_ismapped()
+
+
+def test_zoom_toolbar_appears_with_the_image_and_the_view_is_fitted_to_the_final_area(env):
+    panel = env.panel
+    height_without_bar = panel._canvas.winfo_height()  # sin barra, el área aprovecha todo el panel
+    panel.show(quadrants((3000, 2000)))
+    pump(env.root, 0.4)
+    assert toolbar_is_shown(panel)
+    assert panel._canvas.winfo_height() < height_without_bar  # ahora la barra ocupa su sitio
+    assert [b.cget("text") for b in panel._buttons] == ["−", "+", "Ajustar", "100 %"]
+    assert panel._zoom_label.cget("text").endswith("%") and panel._zoom_label.cget("text") != "— %"
+    # El modelo quedó ajustado al área definitiva (no a la que había antes de aparecer la barra).
+    assert panel.viewport.viewport_size == (panel._canvas.winfo_width(), panel._canvas.winfo_height())
+    assert panel.viewport.fit_mode
+
+
+def test_zoom_behaviour_is_unchanged_once_the_toolbar_is_shown(big):
+    panel = big.panel
+    assert toolbar_is_shown(panel)
+    fit_zoom = panel.viewport.zoom
+    panel._zoom_in_button.invoke()
+    pump(big.root, 0.2)
+    assert panel.viewport.zoom > fit_zoom
+    panel._fit_button.invoke()
+    pump(big.root, 0.2)
+    assert panel.viewport.zoom == pytest.approx(fit_zoom)
+    panel._actual_button.invoke()
+    pump(big.root, 0.2)
+    assert panel._zoom_label.cget("text") == "100 %"
+
+
+def test_showing_another_image_keeps_the_toolbar(big):
+    big.panel.show(quadrants((800, 600)))
+    pump(big.root, 0.2)
+    assert toolbar_is_shown(big.panel)

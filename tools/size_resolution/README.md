@@ -46,9 +46,9 @@ nueva_imagen = op.apply(imagen)
 op = SizeResolutionAdjuster(width_cm=10, height_cm=15, dpi=150, resample=False)
 ```
 
-## Limitación conocida
+## Conservación del tamaño y la resolución en el resto de herramientas
 
-Si después de aplicar "Tamaño y resolución" se aplica "Quitar fondo" o "Semitono", el DPI configurado se pierde: esas dos herramientas regeneran los píxeles desde cero (`rembg`, `numpy`) y no conservan los metadatos de la imagen. No es un bug de esta herramienta — es el orden del pipeline. Si el DPI importa, aplica "Tamaño y resolución" **después** de fondo/semitono, no antes.
+`SizeResolutionAdjuster` es la **única** herramienta autorizada a cambiar los píxeles y la resolución: lo declara con `changes_geometry = True` y `changes_resolution = True` (`core/operation.py`). `ImagePipeline` hace cumplir el contrato en todas las demás: rechaza un cambio de tamaño no declarado y restaura el DPI / perfil ICC que una herramienta (p. ej. Semitono, que reconstruye los píxeles con `numpy`) haya perdido. Por eso el DPI fijado aquí se conserva al aplicar después *Quitar fondo*, *Semitono* o *Nitidez* (ver `core/image_metadata.py` y `tests/test_metadata_preservation.py`).
 
 ## Tests
 

@@ -30,15 +30,20 @@ from pathlib import Path
 from app.services.document_state import DocumentState
 from app.services.processing_service import ProcessingService
 from core.models import AppliedOperation, ImageSnapshot
-from tools.image_loader import ImageLoader, has_transparency
+from tools.image_loader import OPEN_NOTES_KEY, ImageLoader, has_transparency, open_notes
 
 _EXTENSION_FOR_FORMAT = {"PNG": ".png", "JPEG": ".jpg"}
+#: Orígenes que son JPEG: se sugiere guardar como JPG (guardar nunca usa estas extensiones).
+_JPEG_ORIGIN_EXTENSIONS = (".jpg", ".jpeg", ".jpe", ".jfif")
 
 
 @dataclass(frozen=True)
 class OpenResult:
     snapshot: ImageSnapshot
     document: DocumentState
+    #: Lo que no se conservó al abrir (animación, varias páginas, más de 8 bits, CMYK): el
+    #: controlador lo muestra como aviso. Vacío en el caso normal.
+    notes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -81,7 +86,7 @@ class FileService:
 
         - Formato: PNG si la imagen tiene transparencia real; si no, el del
           último guardado o, en su defecto, el del archivo de origen
-          (``.jpg``/``.jpeg`` → JPEG; cualquier otro → PNG).
+          (``.jpg``/``.jpeg``/``.jpe``/``.jfif`` → JPEG; cualquier otro → PNG).
         - Nombre: ``<origen>_editada.<ext>`` sin pisar archivos existentes.
           Si ya se guardó antes, se propone el mismo nombre del destino.
         - Carpeta: la del último destino o, si no hay, la del origen.
@@ -90,7 +95,7 @@ class FileService:
             fmt = "PNG"
         elif document.save_format is not None:
             fmt = document.save_format
-        elif document.origin_path.suffix.lower() in (".jpg", ".jpeg"):
+        elif document.origin_path.suffix.lower() in _JPEG_ORIGIN_EXTENSIONS:
             fmt = "JPEG"
         else:
             fmt = "PNG"
@@ -110,12 +115,14 @@ class FileService:
         """Abre ``path`` en el motor. Si falla, el documento actual no cambia."""
         path = Path(path)
         snapshot = self._processing.open_image(path)
+        notes = open_notes(snapshot.image)
+        snapshot.image.info.pop(OPEN_NOTES_KEY, None)  # son del aviso de apertura, no de la imagen
         document = DocumentState(
             display_name=path.name,
             origin_path=path,
             saved_operations=snapshot.operations,
         )
-        return OpenResult(snapshot=snapshot, document=document)
+        return OpenResult(snapshot=snapshot, document=document, notes=notes)
 
     def write(self, path: Path, *, flatten: bool = False) -> SaveResult:
         """Escribe la imagen de trabajo en ``path`` (formato = extensión).

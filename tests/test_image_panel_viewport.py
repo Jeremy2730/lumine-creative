@@ -39,7 +39,7 @@ from config.settings import Settings
 from gui.main_window import MainWindow, _continues_document
 from gui.panels.image_panel import ImagePanel
 
-TITLE = "Herramienta para Diseño"
+TITLE = "Lumine Creative"
 RED, GREEN, BLUE, YELLOW = (255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255), (255, 255, 0, 255)
 
 
@@ -321,14 +321,20 @@ def test_tools_in_fit_mode_stay_fitted(app):
     assert_centred_and_proportional(panel, (900, 1400))
 
 
-def test_reopening_the_same_file_fits_again(app):
+def test_reopening_the_same_file_does_not_reload_nor_change_the_view(app):
+    """Desde v16 pedir el archivo que ya está abierto no lo reabre (ver FileController.open_path):
+    solo vuelve al editor, así que el visor conserva su zoom. Una imagen DISTINTA sí se ajusta de
+    nuevo (``test_tools_keep_zoom_and_framing_and_a_new_image_fits_again``)."""
     path = make_image(app.src)
     open_image(app, path)
     panel = app.win._image_panel
+    model = panel.viewport
     panel.viewport.set_zoom(2.0)
     panel.redraw()
-    open_image(app, path)  # mismo archivo, sin operaciones: documento nuevo
-    assert panel.viewport.fit_mode
+    open_image(app, path)  # mismo archivo: no hay documento nuevo
+    assert panel.viewport is model and model.zoom == 2.0 and not model.fit_mode
+    open_image(app, make_image(app.src, "otra.png", (1200, 800)))  # otro archivo: documento nuevo
+    assert model.fit_mode
 
 
 def test_changing_the_dimensions_keeps_the_framing_proportionally(app):
@@ -383,7 +389,7 @@ def test_header_with_name_and_author_is_kept(app):
             yield from labels(child)
 
     texts = list(labels(app.win))
-    assert "HERRAMIENTA PARA DISEÑO" in texts
+    assert TITLE in texts  # tal cual, sin pasar a mayúsculas
     assert any(text.startswith("by ") for text in texts)
 
 
@@ -442,3 +448,10 @@ def snap(source, count):
 )
 def test_continues_document_decision(previous, current, expected):
     assert _continues_document(previous, current) is expected
+
+
+def test_main_window_has_no_zoom_toolbar_before_opening_an_image_and_shows_it_after(app):
+    panel = app.win._image_panel
+    assert panel._toolbar.winfo_manager() == ""  # pantalla inicial limpia
+    open_image(app, make_image(app.src))
+    assert panel._toolbar.winfo_manager() == "grid"

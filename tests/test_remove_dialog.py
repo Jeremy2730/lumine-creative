@@ -530,3 +530,11 @@ def test_closing_right_after_opening_cancels_the_deferred_window_setup(env):
     assert d._setup_job is not None  # la preparación modal sigue pendiente justo tras abrir
     env.remove.close()
     assert not d._alive and d._setup_job is None
+
+
+def test_the_remove_viewer_keeps_its_zoom_toolbar_from_the_start(env):
+    """Etapa 2: ocultar la barra sin imagen en ImagePanel no debe afectar a Remove, que muestra la
+    imagen original al abrirse."""
+    panel = env.dialog._viewer
+    assert panel._toolbar.winfo_manager() == "grid"
+    assert [b.cget("text") for b in panel._buttons] == ["−", "+", "Ajustar", "100 %"]

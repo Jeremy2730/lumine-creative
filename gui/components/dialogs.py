@@ -71,6 +71,7 @@ def ask_unsaved_changes(
         title="Cambios sin guardar",
         message=(
             f"«{name}» tiene cambios sin guardar.\n\n"
+            "¿Deseas guardar los cambios antes de continuar?\n\n"
             "Sí: guardar los cambios\n"
             "No: descartarlos\n"
             "Cancelar: volver sin hacer nada"

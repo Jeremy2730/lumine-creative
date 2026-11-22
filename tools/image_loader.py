@@ -15,6 +15,9 @@ Responsabilidad:
 No conoce:
     - GUI, documentos, diálogos ni algoritmos de procesamiento.
 
+Formatos que se pueden ABRIR (``Settings.allowed_extensions``): JPG, JPEG, JPE, JFIF, PNG, WebP,
+BMP, TIF, TIFF y GIF. Guardar sigue limitado a PNG y JPG/JPEG (``SAVE_FORMATS``).
+
 Notas:
     - PNG conserva el alfa. JPG no admite transparencia: si la imagen
       tiene píxeles transparentes, ``save`` exige ``flatten_alpha=True``
@@ -28,6 +31,27 @@ Notas:
       menos que se le pasen explícitamente a ``save()``; por eso se
       reenvían aquí. En PNG el DPI se guarda como píxeles/metro y puede
       releerse con una deriva mínima (300 → 299.9994).
+
+Apertura de formatos con particularidades (``load``):
+    - Profundidad de 16 bits (``I;16``, ``I``, ``F``): ``convert("RGBA")`` satura (casi todo
+      quedaría blanco). Se normaliza a 8 bits conservando la apariencia (16 → 8 bits = valor/257;
+      sin reestirar el contraste cuando el rango es el nominal) y se avisa. El archivo original no
+      se toca. Un PNG o TIFF de 16 bits por canal en RGB lo reduce Pillow a 8 bits al leerlo.
+    - TIFF sin ``XResolution``/``YResolution``: Pillow devuelve ``dpi=(1, 1)`` por omisión. Eso NO
+      es una resolución real: se descarta y el documento queda con resolución desconocida (nunca
+      se inventa un valor). Lo mismo si la unidad es "ninguna" (solo relación de aspecto).
+    - Animaciones (GIF, WebP, APNG) y archivos de varias páginas/imágenes (TIFF, MPO): se abre
+      SOLO el primer fotograma/página y se avisa; la animación completa no se edita ni se guarda.
+    - Transparencia: PNG (RGBA, paleta con tRNS, color clave), WebP y GIF se pasan a RGBA con su
+      alfa. GIF solo admite alfa de 1 bit.
+    - Perfiles ICC: se conservan los de tipo RGB. Un perfil de grises o CMYK se descarta, porque
+      tras convertir a RGBA ya no describiría los colores. LIMITACIÓN: una imagen CMYK se convierte
+      a RGB sin gestión de color (aunque traiga perfil) y sus colores pueden diferir del
+      original; se avisa.
+    - LIMITACIÓN conocida (de Pillow, no de la aplicación): un TIFF sin comprimir de grises u 16 bits
+      con orientación EXIF 5-8 se abre sin girar (los RGB y el resto de formatos sí se giran).
+    - Los avisos viajan en ``image.info[OPEN_NOTES_KEY]`` y se leen con ``open_notes``; no son
+      metadatos de la imagen (no se guardan).
 """
 from __future__ import annotations
 
@@ -39,6 +63,7 @@ from collections.abc import Iterable
 from contextlib import suppress
 from pathlib import Path
 
+import numpy as np
 from PIL import Image, ImageCms, ImageOps, UnidentifiedImageError
 
 from core.exceptions import ImageLoadError, ImageSaveError, UnsupportedFormatError
@@ -51,6 +76,67 @@ SAVE_FORMATS: dict[str, str] = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG"}
 DEFAULT_JPEG_QUALITY = 95
 
 _WHITE = (255, 255, 255, 255)
+
+#: Clave de ``Image.info`` con los avisos de la apertura (tupla de textos). Los pone ``load`` y los
+#: lee ``open_notes``; ninguna herramienta ni el guardado la usan.
+OPEN_NOTES_KEY = "lumine_open_notes"
+
+# Etiquetas TIFF: XResolution, YResolution y ResolutionUnit (1 = ninguna, 2 = pulgada, 3 = cm).
+_TIFF_X_RESOLUTION, _TIFF_Y_RESOLUTION, _TIFF_RESOLUTION_UNIT = 282, 283, 296
+_ANIMATION_FORMATS = ("GIF", "WEBP", "PNG")  # PNG: APNG
+_HIGH_DEPTH_MODES = ("I;16", "I;16L", "I;16B", "I;16N", "I", "F")
+
+
+def open_notes(image: Image.Image) -> tuple[str, ...]:
+    """Avisos que dejó ``ImageLoader.load`` al abrir ``image`` (vacío si no hay ninguno)."""
+    return tuple(image.info.get(OPEN_NOTES_KEY, ()))
+
+
+def _frame_count(img: Image.Image) -> int:
+    return int(getattr(img, "n_frames", 1) or 1)
+
+
+def _has_declared_resolution(img: Image.Image) -> bool:
+    """False si el TIFF no declara su resolución (Pillow rellena ``dpi=(1, 1)`` por omisión)."""
+    if img.format != "TIFF":
+        return True
+    tags = getattr(img, "tag_v2", None)
+    if tags is None:
+        return True
+    if _TIFF_X_RESOLUTION not in tags or _TIFF_Y_RESOLUTION not in tags:
+        return False
+    return tags.get(_TIFF_RESOLUTION_UNIT) != 1  # unidad "ninguna": solo relación de aspecto
+
+
+def _to_8_bit(img: Image.Image) -> Image.Image:
+    """Escala una imagen de 16/32 bits o flotante a 8 bits en escala de grises ("L").
+
+    - 16 bits (``I;16*``): valor/257 (0 → 0, 65535 → 255). Sin reestirar el contraste.
+    - ``I`` (32 bits con signo): si cabe en 0–255 se deja igual; si cabe en 0–65535 se trata como
+      16 bits; si no, se estira entre su mínimo y su máximo.
+    - ``F``: si está en 0–1 se multiplica por 255; si no, se estira entre su mínimo y su máximo.
+    """
+    if img.mode.startswith("I;16"):
+        # Aritmética entera (sin copias en coma flotante): redondeo de valor/257, exacto en 0 y 65535.
+        scaled = (np.asarray(img).astype(np.uint32) * 255 + 32767) // 65535
+        out = Image.fromarray(scaled.astype(np.uint8), "L")
+        out.info = dict(img.info)
+        return out
+    data = np.nan_to_num(np.asarray(img).astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    low, high = float(data.min()), float(data.max())
+    if img.mode == "I" and low >= 0 and high <= 255:
+        scaled = data
+    elif img.mode == "I" and low >= 0 and high <= 65535:
+        scaled = data / 257.0
+    elif img.mode == "F" and low >= 0 and high <= 1:
+        scaled = data * 255.0
+    elif high > low:
+        scaled = (data - low) * (255.0 / (high - low))
+    else:
+        scaled = np.zeros_like(data)  # imagen plana: no hay contraste que estirar
+    out = Image.fromarray(np.clip(np.rint(scaled), 0, 255).astype(np.uint8), "L")
+    out.info = dict(img.info)
+    return out
 
 
 def has_transparency(image: Image.Image) -> bool:
@@ -84,6 +170,36 @@ def _is_rgb_profile(icc_profile: bytes) -> bool:
         return profile.profile.xcolor_space.strip() == "RGB"
     except Exception:  # noqa: BLE001 - bytes no confiables: cualquier fallo = descartar
         return False
+
+
+def _open_notes_for(img: Image.Image) -> tuple[str, ...]:
+    """Avisos sobre lo que NO se conserva al abrir ``img`` (se calculan antes de convertir)."""
+    notes: list[str] = []
+    frames = _frame_count(img)
+    if frames > 1:
+        # Pillow también llama «animado» a un TIFF/MPO de varias páginas: aquí solo son animaciones
+        # los formatos que de verdad las tienen.
+        if img.format in _ANIMATION_FORMATS and getattr(img, "is_animated", False):
+            notes.append(
+                f"Es una animación de {frames} fotogramas: se abrió solo el primer fotograma. "
+                "La animación completa no se edita ni se conserva al guardar."
+            )
+        else:
+            notes.append(
+                f"Contiene {frames} páginas o imágenes: se abrió solo la primera. "
+                "Las demás no se editan ni se conservan al guardar."
+            )
+    if img.mode in _HIGH_DEPTH_MODES:
+        notes.append(
+            "Imagen de más de 8 bits por canal: se convirtió a 8 bits para editarla "
+            "(el archivo original no se modifica)."
+        )
+    if img.mode == "CMYK":
+        notes.append(
+            "Imagen CMYK: se convirtió a RGB sin gestión de color y sus colores pueden "
+            "diferir del original."
+        )
+    return tuple(notes)
 
 
 class ImageLoader:
@@ -139,6 +255,10 @@ class ImageLoader:
         con orientación 6 se abre ya girada). El DPI y el perfil ICC RGB se
         conservan en ``image.info``; un perfil que no sea RGB se descarta
         porque tras ``convert("RGBA")`` ya no describiría los colores.
+
+        Casos especiales (16 bits, TIFF sin resolución, animaciones, varias páginas, CMYK):
+        ver la docstring del módulo. Lo que no se puede conservar se anota en
+        ``image.info[OPEN_NOTES_KEY]`` (``open_notes``) para que quien abre avise al usuario.
         """
         path = Path(path)
         if not self.is_supported(path):
@@ -147,7 +267,12 @@ class ImageLoader:
             )
         try:
             with Image.open(path) as img:
-                rgba = ImageOps.exif_transpose(img).convert("RGBA")
+                notes = _open_notes_for(img)
+                resolution_known = _has_declared_resolution(img)
+                work = ImageOps.exif_transpose(img)
+                if work.mode in _HIGH_DEPTH_MODES:
+                    work = _to_8_bit(work)
+                rgba = work.convert("RGBA")
         except (
             OSError,
             UnidentifiedImageError,
@@ -156,9 +281,14 @@ class ImageLoader:
             SyntaxError,
         ) as exc:
             raise ImageLoadError(detail=f"No se pudo abrir {path}: {exc}") from exc
+        if not resolution_known:
+            rgba.info.pop("dpi", None)  # no es una resolución real: queda desconocida
+            rgba.info.pop("resolution", None)
         icc_profile = rgba.info.get("icc_profile")
         if icc_profile and not _is_rgb_profile(icc_profile):
             rgba.info.pop("icc_profile", None)
+        if notes:
+            rgba.info[OPEN_NOTES_KEY] = notes
         return rgba
 
     def save(

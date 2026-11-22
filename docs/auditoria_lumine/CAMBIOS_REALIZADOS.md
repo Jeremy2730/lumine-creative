@@ -17,7 +17,7 @@ Base: `luminecreative.zip` recibido hoy (conservado intacto como referencia). En
 | `tests/test_import_integrity.py` | 3 pruebas estáticas, sin Tk: importaciones del proyecto válidas; sin código de pruebas en producción; `RemoveDialog` existe donde se importa. Habría detectado este fallo |
 
 ## Documentos añadidos
-`docs/auditoria_lumine/INFORME_AUDITORIA_LUMINE.md`, `PLAN_ARREGLOS_LUMINE.md`, `CAMBIOS_REALIZADOS.md` y `FASE2_INFORME_ARQUITECTONICO_LUMINECREATIVE.md`.
+`docs/auditoria_lumine/INFORME_AUDITORIA_LUMINE.md`, `PLAN_ARREGLOS_LUMINE.md`, `CAMBIOS_REALIZADOS.md` y `architecture/FASE2_INFORME_ARQUITECTONICO_LUMINECREATIVE.md`.
 
 ## Pruebas ejecutadas (sandbox, sin Tk)
 
@@ -105,82 +105,10 @@ Sin cambios en OK, Semitono, documento, zoom de Lumine ni visor.
 
 ---
 
-# Corrección (17-nov-2026): minimizar (−) de Remove — v4
+# Histórico superado: intentos v4, v5 y v6 (minimizar Remove)
 
-**Resultado de tu validación de v3:** todo bien salvo el botón − de Remove.
+Los intentos v4 (botón − propio con *subclassing* nativo), v5 (cierre fatal de Python por llamar a Tk desde un callback nativo) y v6 (ocultar/restaurar Remove con Lumine) **ya no existen en el código**: la decisión v7 retiró todo ese mecanismo. Se conserva solo la lección técnica: *un callback nativo (ctypes/WNDPROC) nunca debe llamar a Tk/Tcl*. El detalle de esos intentos se retiró de este documento en la limpieza previa a Git para que no contradiga el estado actual.
 
-**Diagnóstico (por análisis; sin Windows aquí, son hipótesis razonadas):**
-- v3 dejaba que Remove se minimizara SOLA y luego reaccionaba (`<Unmap>`, comprobar `state()` de ambas ventanas, `master.iconify()` y un sondeo de 150 ms para `deiconify`). Eso depende de tres supuestos no garantizados en Tk/Windows: que `<Unmap>` llegue para una ventana propia minimizada, que `state()` devuelva `"iconic"` en ese momento y que `deiconify()` sobre una ventana propia cuya dueña sigue minimizada surta efecto. Además es una carrera: Remove ya está minimizada (un estado que Windows trata de forma especial en ventanas propias, con barra de título suelta en el escritorio) antes de actuar.
-- El sondeo no era la causa sino la consecuencia de ese diseño: restaurar desde fuera algo que ya está minimizado.
-- `WM_ICONIFY/WM_WITHDRAW/WM_DEICONIFY` no son mensajes de Windows (son nombres de Tk: `iconify/withdraw/deiconify`); el mensaje nativo pertinente es `WM_SYSCOMMAND` con `SC_MINIMIZE`.
-- Grab: el sondeo restablecía el grab tras `deiconify`; el grab de Tk no se pierde por minimizar, así que no era el problema, pero se rehace al volver por seguridad.
-
-**Solución (reemplaza el mecanismo, no añade otro):**
-1. `install_minimize_hook` intercepta `SC_MINIMIZE` en el HWND de Remove y lo consume: **Remove nunca se minimiza sola**.
-2. En su lugar se llama a `master.iconify()` (diferido un turno con `after_idle`): Lumine se minimiza y Windows oculta con ella a su ventana propia (`transient`) → un solo icono en la barra de tareas.
-3. Al recuperar Lumine, Windows vuelve a mostrar a Remove delante; el evento `<Map>` de Lumine (una vez por minimizado, sin sondeo) asegura `lift()` y devuelve el control modal (`grab_set`).
-4. El botón − solo se pide a Windows si el gancho quedó instalado; el gancho se deshace en `destroy()`.
-5. Minimizar Lumine directamente no se toca (el flag solo lo activa la orden desde Remove). Maximizar/restaurar, X, Cancelar, sonido, OK y visor: sin cambios.
-
-| Archivo | Cambio |
-|---|---|
-| `tools/remove/window_policy.py` | Nuevos `is_minimize_command`, `install_minimize_hook`/`MinimizeHook`; `enable_minimize_maximize(minimize=...)`; eliminadas `follows_main_minimize` y `main_is_restored` |
-| `tools/remove/dialog.py` | Eliminados `_on_unmap`, `_follow_main_window`, `_follow_job` y `_FOLLOW_MS`; añadidos `_request_minimize`, `_minimize_with_main`, `_on_main_map`, `_restore_after_main` |
-| `tests/test_remove_window_policy.py` | Pruebas sin Tk del gancho con `ctypes` simulado |
-| `tests/test_remove_dialog.py` | Pruebas de Windows reescritas (envían `SC_MINIMIZE` real) |
-
-**Ejecutado aquí:** suite `666 passed, 4 skipped, 5 errors` (mismos 5 módulos con `customtkinter`); importación con Tk simulado OK. **PENDIENTE WINDOWS:** todo el comportamiento real (no se considera resuelto hasta tu confirmación).
-
----
-
-# Corrección (17-nov-2026): cierre fatal de Python al pulsar − de Remove — v5
-
-**Hecho aportado por ti:** el cierre fatal ocurre exactamente al pulsar − en Remove (v4).
-
-**Ruta de ejecución que lo provoca (por análisis del diseño de `_tkinter`; no pude reproducirlo ni leer el código fuente de CPython 3.11 desde el sandbox, así que es una hipótesis fuerte, no una certeza):**
-1. Windows envía `WM_SYSCOMMAND/SC_MINIMIZE` al HWND de Remove mientras Tk está dentro de `Tcl_DoOneEvent` (el bucle `mainloop`).
-2. Se ejecuta mi `WNDPROC` de `ctypes`. `ctypes` toma el GIL (`PyGILState_Ensure`), pero **no** hace la contabilidad propia de `_tkinter` (`ENTER_PYTHON/LEAVE_PYTHON`, que guarda/restaura `tcl_tstate`).
-3. En v4 el callback llamaba a Tk (`self.after_idle(...)`) → `ENTER_TCL/LEAVE_TCL` deja `tcl_tstate = NULL`.
-4. En el mismo `Tcl_DoOneEvent` Tcl ejecuta después el script de ese `after idle` (y/o los eventos de minimizado); `ENTER_PYTHON` hace `PyEval_RestoreThread(tcl_tstate)` con `NULL` → **error fatal de Python**.
-Regla que se deduce: **desde un callback nativo no se puede llamar a Tk/Tcl** (ni `after`, ni `iconify`, ni siquiera `after_idle`), aunque el hilo sea el principal.
-
-**Corrección mínima:**
-- El callback nativo ya **no usa Tk**. Hace dos cosas, ambas de Windows/Python puro: `PostMessageW(HWND_Lumine, WM_SYSCOMMAND, SC_MINIMIZE, 0)` (asíncrono: Lumine procesa la orden por su ruta normal, igual que su propio −) y pone un indicador (`_mark_minimized`). Los dos HWND se calculan antes, fuera del callback.
-- Eliminados `_request_minimize` y `_minimize_with_main` (eran los que llamaban a Tk).
-- Al volver Lumine, `<Map>` (entregado por Tk de forma normal, no desde el callback nativo) pone Remove delante y recupera el modal, una vez por minimizado, sin sondeo ni ciclos (no se vuelve a minimizar nada).
-- La función nativa se guarda de forma permanente (`_KEEP_ALIVE`): un mensaje tardío (p. ej. `WM_NCDESTROY`) nunca llama a memoria liberada.
-- Prueba estática (`test_the_native_callback_makes_no_tk_calls`): falla si alguien vuelve a poner Tk dentro del callback (comprobado por mutación).
-
-**Ejecutado aquí:** suite sin Tk; **PENDIENTE WINDOWS:** todo el comportamiento real.
-
----
-
-# Corrección (17-nov-2026): Remove quedaba visible al minimizar Lumine — v6
-
-**Síntoma (tu prueba de v5):** el cierre fatal desapareció; al pulsar − en Remove se minimiza Lumine pero Remove sigue visible.
-
-**Investigación (qué pude y qué no desde el entorno de desarrollo, sin Windows ni Tk):**
-1. *Propiedad.* El código establece la relación solo con `self.transient(self.master)` (Tk). En Tk/Windows eso debería crear a Remove como ventana propiedad (owned) del HWND envoltorio de Lumine. No hay en el proyecto ninguna otra llamada Win32 de propiedad.
-2–3. *HWND y propietario reales.* **No verificable aquí.** Añadí el diagnóstico `window_report` (HWND de ambas, `GetWindow(GW_OWNER)`, `GA_ROOTOWNER`, visibilidad, minimizada, estilo extendido, y `remove_owner_is_lumine`). Se activa con la variable de entorno `LUMINE_DEBUG_WINDOWS=1` y escribe en el log y en `%TEMP%\lumine_remove_windows.log` en tres momentos: al preparar la ventana, al minimizar Lumine y al restaurarla.
-4–5. *Por qué Remove queda visible.* Windows solo oculta con su dueña a las ventanas que de verdad son «owned». Que Remove siga visible tras minimizar Lumine implica que, en la práctica, Windows NO está tratando a Remove como propiedad del HWND de Lumine (el HWND que Tk usó como propietario, o su estado `transient`, no coincide con el envoltorio de Lumine, o se perdió al recrear la ventana). **Esto es una inferencia a partir de tu síntoma, no una medición**; el diagnóstico de arriba la confirmará o refutará.
-6. *Restauración.* Si Windows nunca la ocultó, tampoco la restaura: no había ningún mecanismo mío que lo hiciera (v5 dependía solo de la propiedad del sistema; el `<Map>` de v5 solo actuaba si se había marcado una minimización).
-
-**Cambio mínimo (no depende de la propiedad de Windows):**
-- Remove se oculta/restaura por sí misma a partir de los eventos de Tk de Lumine, en contexto normal de Tk: `<Unmap>` de Lumine con `state()=="iconic"` → `withdraw()`; `<Map>` → `deiconify()`, `lift()`, `grab_set` y un único reintento a los 100 ms (el grab exige ventana visible).
-- Los enlaces a Lumine se hacen **una vez por ventana principal** y se reparten a la Remove abierta (referencia débil): no se acumulan enlaces ni hace falta `unbind`.
-- Se mantiene v5 íntegro: el callback nativo solo hace `PostMessageW` a Lumine y no llama a Tk (cubierto por la prueba estática). Se elimina el indicador `_minimized_with_main` y `_mark_minimized` (ya no hacen falta).
-- Efecto colateral deliberado: cualquier minimización de Lumine con Remove abierta (también la de su propio − o Win+↓) oculta Remove con ella. Con Remove cerrada no hay ningún enlace activo y Lumine se comporta como siempre.
-
-| Archivo | Cambio |
-|---|---|
-| `tools/remove/window_policy.py` | Nuevos `window_report` y `log_window_report` (diagnóstico). `install_minimize_hook` sin cambios de lógica |
-| `tools/remove/dialog.py` | `_on_main_unmap`, `_on_main_map` reescrito, `_retake_modal`, `_watch_main_window`; eliminados `_minimized_with_main` y `_mark_minimized` |
-| `tests/test_remove_window_policy.py` | Pruebas del diagnóstico (propietario sí/no) y del log |
-| `tests/test_remove_dialog.py` | Pruebas Windows: Remove oculta (no minimizada), restauración con modal, procesamiento continuo, Lumine sin Remove |
-
-**Ejecutado aquí:** suite `673 passed, 4 skipped, 5 errors` (los mismos 5 módulos con `customtkinter`); importación con Tk simulado OK; simulación del orden de llamadas de los manejadores (`withdraw` → `deiconify`, `lift`, modal, un reintento; sin duplicados). **PENDIENTE WINDOWS:** todo el comportamiento real.
-
----
 
 # Decisión (17-nov-2026): Remove sin botón minimizar — v7 (sustituye a v5 y v6)
 
@@ -239,3 +167,126 @@ Informe completo: `docs/auditoria_lumine/AUDITORIA_CONSERVACION_TAMANO_RESOLUCIO
 | `tests/test_metadata_preservation.py` (nuevo) | 30 pruebas |
 
 Remove y `comic_effect.py` no se modificaron. Efecto: Semitono ahora conserva PPI e ICC por la política global. Ejecutado: `702 passed, 4 skipped, 5 errors` (Tk). Pendiente Windows: repetir el caso con rembg real.
+
+---
+
+# Limpieza documental previa a Git — v10 (17-nov-2026)
+
+Sin cambios de código ni de pruebas. Eliminados: `docs/auditoria_lumine/finalizar_etapa_0/diff_final.patch` (diff antiguo de un estado ya superado), `docs/auditoria_lumine/architecture/FASE_2_DISENO_ARQUITECTONICO.md` (archivo vacío) y la copia duplicada `docs/auditoria_lumine/FASE2_INFORME_ARQUITECTONICO_LUMINECREATIVE.md` (idéntica a la de `architecture/`, salvo saltos de línea). Actualizados: `README.md` (reescrito para el estado real), `tools/size_resolution/README.md` (se retiró la "limitación conocida" que la política de conservación ya resolvió), `.gitignore` (ampliado) y este registro (se condensó el relato superado de v4–v6).
+
+
+---
+
+# v11 (18-nov-2026): identidad, zoom sin imagen y formatos de apertura
+
+**Etapa 1 — nombre.** `Settings.app_title = "Lumine Creative"`; el encabezado ya no lo pasa a mayúsculas. El autor no cambia. Prueba nueva: `tests/test_app_identity.py`.
+
+**Etapa 2 — zoom sin imagen.** `ImagePanel` oculta la barra de zoom (`grid_remove`) mientras no hay imagen y la muestra en `show()` antes de medir el área. Remove no se modificó (muestra su imagen al construirse, por lo que su barra aparece desde el principio). Pruebas de ventana nuevas en `test_image_panel_interaction.py`, `test_image_panel_viewport.py` y `test_remove_dialog.py` (solo ejecutables con Tk).
+
+**Etapa 3 — formatos.** Se pueden abrir JPG, JPEG, JPE, JFIF, PNG, WebP, BMP, TIF, TIFF y GIF; guardar sigue siendo PNG o JPG. `ImageLoader.load` normaliza 16 bits a 8, descarta el DPI `(1, 1)` por omisión de los TIFF sin resolución y deja avisos (`open_notes`) para animaciones, TIFF de varias páginas, más de 8 bits y CMYK; `FileService.open` los devuelve en `OpenResult.notes` y `FileController` los muestra como advertencia. Pruebas: `tests/test_open_formats.py` (72) y `tests/test_open_dialog_filter.py` (necesita tkinter).
+
+Limitaciones que permanecen: CMYK sin gestión de color; TIFF sin comprimir de grises/16 bits con orientación EXIF 5–8 se abre sin girar (Pillow).
+
+---
+
+# v12 (19-nov-2026): Etapa 4, servicio de archivos recientes
+
+Base: v11 (validada en Windows por el autor). Sin pantalla de inicio, miniaturas ni caché.
+
+| Archivo | Cambio |
+|---|---|
+| `app/services/recent_files.py` (nuevo) | `RecentFiles`: registrar, consultar, retirar, limpiar, depurar ausentes; JSON atómico; ruta normalizada; JSON corrupto apartado como `.corrupt`; sin Tkinter |
+| `config/settings.py` | `default_user_data_dir()` (`%APPDATA%\LumineCreative`, macOS, XDG; `LUMINE_DATA_DIR`), `Settings.data_dir`, `Settings.recent_files_limit = 20` |
+| `app/controllers/file_controller.py` | parámetro opcional `recent_files`; registra en `done()` de `_start_open`, solo tras abrir y mostrar bien; un fallo del historial no interrumpe la apertura |
+| `app/application.py` | `build_controllers` crea el servicio y lo inyecta |
+| `tests/conftest.py` | aísla los datos de usuario (`LUMINE_DATA_DIR` a una carpeta temporal) en todas las pruebas |
+| `tests/test_recent_files.py`, `tests/test_recent_files_integration.py` (nuevos) | 59 pruebas |
+| `README.md` | sección del servicio y de la ubicación del JSON |
+
+Limitaciones: las rutas se comparan de forma léxica (sin resolver enlaces ni nombres 8.3); comprobar existencia puede tardar con unidades de red caídas (la futura interfaz debería consultarlo fuera del hilo principal); la vía heredada `DesignController.open_image` no registra (la interfaz no la usa); aún no hay forma de consultar el servicio desde la ventana.
+
+---
+
+# v13 (21-nov-2026): Etapa 5, servicio de miniaturas y caché
+
+Base: v12 (validada en Windows: 1007 passed, 4 skipped). Sin pantalla de inicio, tarjetas ni listas; ninguna miniatura se muestra todavía.
+
+| Archivo | Cambio |
+|---|---|
+| `app/services/thumbnails.py` (nuevo) | `ThumbnailService` (`get`, `remove`, `retain`, `clear`, `prune`, `cache_size`, `cache_key`) y `Thumbnail`; sin Tkinter ni dependencia de `RecentFiles` |
+| `config/settings.py` | `THUMBNAILS_FOLDER`, `thumbnail_max_size` (256×256), `thumbnail_jpeg_quality` (85), `thumbnail_cache_max_bytes` (50 MiB), `Settings.thumbnails_dir` |
+| `app/application.py` | fábrica `build_thumbnail_service(settings)`; no está conectada a `build_controllers` |
+| `tests/test_thumbnails.py`, `tests/test_thumbnails_integration.py` (nuevos) | pruebas del servicio y de su convivencia con `RecentFiles` |
+| `README.md` | sección de miniaturas, estructura y estado |
+
+Invalidación: cambia el tamaño o la fecha (ns) del original, la caja o la calidad → nombre distinto → se regenera y se borran las versiones anteriores del mismo original. Caché ilegible o fuera de la caja → se descarta y se regenera. Original ausente → `None` sin tocar la caché. Limpieza: límite de bytes (menos usadas primero, la recién escrita protegida) y `remove`/`retain`/`clear` bajo demanda. `RecentFiles` y su JSON no cambian.
+
+Limitaciones: no se conserva el perfil ICC en la miniatura; generar es trabajo de disco/CPU y la interfaz debe pedirlo fuera del hilo principal; las rutas se comparan de forma léxica (igual que `RecentFiles`); en TIFF de grises/16 bits con EXIF 5–8 Pillow no gira (como al abrir); un original reemplazado conservando tamaño y fecha exactos no se detecta.
+
+---
+
+# v14 (21-nov-2026): Etapa 6, pantalla de inicio integrada
+
+Base: v13 corregida (validada en Windows con la aserción de `test_thumbnails.py` ya corregida: 1109 passed esperados). `RecentFiles`, `ThumbnailService`, el JSON de recientes, `image_panel.py`, `ViewportModel`, `ViewportRenderer`, `tools/` y el PDF del árbol no cambian.
+
+| Archivo | Cambio |
+|---|---|
+| `app/controllers/start_controller.py` (nuevo) | `StartController`, `StartItem`, `StartScreenView` y utilidades puras (`fit_inside`, `shorten_middle`, `shorten_path`); sin Tkinter |
+| `gui/panels/start_view.py` (nuevo) | `StartView`: bienvenida, «Abrir imagen…», tarjetas de recientes, estado vacío, «No disponible» |
+| `gui/main_window.py` | parámetro opcional `start_controller`; `StartView` en la celda del visor; `_sync_center_view` (`tkraise` según `_snapshot is None`); el sondeo entrega los resultados; el cierre cierra el controlador |
+| `gui/panels/__init__.py` | exporta `StartView` |
+| `app/controllers/file_controller.py` | propiedad `recent_files` y `set_opened_listener` (aviso tras abrir y registrar bien; un fallo del oyente no interrumpe la apertura) |
+| `app/application.py` | `build_start_controller` y su uso en `DesignApplication.run` |
+| `tests/test_start_controller.py` (nuevo) | lógica, hilos, generaciones, ausentes, integración con la pila real (sin Tk) |
+| `tests/test_start_view.py` (nuevo) | widgets reales y `MainWindow` (necesitan tkinter y display; se saltan sin ellos) |
+| `README.md` | sección «Pantalla de inicio», estructura y estado |
+
+Reutilizado: `RecentFiles` (instancia del `FileController`), `build_thumbnail_service`, `BackgroundTaskRunner` y el sondeo de 50 ms de `MainWindow`, `FileController.open_path`/`open_dialog`, `PrimaryButton`, `ImagePanel` intacto.
+
+Limitaciones: no existe «Cerrar documento», así que tras abrir una imagen no se vuelve al inicio; la lista no se puede ordenar, buscar ni editar; hasta 20 recientes (`recent_files_limit`) en una cuadrícula con desplazamiento; las miniaturas no conservan el perfil ICC; las pruebas de `StartView`/`MainWindow` requieren Windows (o `xvfb`) y no se pueden ejecutar en el entorno de desarrollo (sin tkinter): en la primera validación en Windows fallaron 4 (3 aserciones sobre `winfo_manager` del marco desplazable, que devuelve `canvas`, y una carrera de la prueba de reapertura); se corrigieron ocultando un contenedor propio en vez del marco desplazable.
+
+---
+
+# v15 (21-nov-2026): ajuste visual de la pantalla de inicio
+
+Base: v14 (referencia en Windows: 1173 passed, 4 skipped). Solo distribución; el diseño interno de la bienvenida (colores, tipografías, tarjetas, miniaturas, estado vacío, «No disponible») no cambia.
+
+Qué era cada elemento (`gui/main_window.py`): el encabezado interior «Lumine Creative / by …» es `MainWindow._build_header` (fila 0); el rectángulo oscuro inferior es `StatusPanel` (fila 3, barra de estado vacía); el panel de bienvenida es `StartView` (fila 1).
+
+| Archivo | Cambio |
+|---|---|
+| `gui/main_window.py` | `_sync_layout`: con la pantalla de inicio delante se oculta el encabezado y la barra de estado vacía (`grid_remove`) y `StartView` toma el espacio (`pady` 16/16); la barra de estado reaparece si hay aviso, error o trabajo en curso (conserva su función al fallar o tardar una apertura); con el visor todo igual que antes. Se guardan `_header`, `_status_message_shown` y `_status_busy` |
+| `tests/test_start_view.py` | 8 pruebas nuevas de distribución (necesitan tkinter y display) |
+| `README.md` | nota de distribución |
+
+Sin cambios: barra de título y nombre de la aplicación, menú «Archivos»/«Herramientas», `Settings.author` y `app_title`, `StartView`, `StartController`, `RecentFiles`, `ThumbnailService`, `FileController`, visor, `tools/`, PDF del árbol. El encabezado y la barra de estado siguen existiendo; solo se ocultan mientras se ve el inicio. Una vez abierta una imagen reaparecen y no se vuelve al inicio (aún no hay «Cerrar documento»).
+
+Pendiente de validar en Windows: las pruebas de distribución y el aspecto real maximizada, en ventana normal y al redimensionar.
+
+---
+
+# v16 (21-nov-2026): botón Inicio (🏠), flecha de regreso (←) y reemplazo seguro del documento
+
+Base: v15 (referencia en Windows: 1180 passed, 5 skipped; no es validación de v16).
+
+**Auditoría previa.** Cambios pendientes: ya existía un mecanismo fiable, `DocumentState.has_unsaved_changes(operaciones)` (compara la tupla de operaciones aplicadas con las del último guardado/apertura); no se creó ninguna bandera nueva. Punto común de apertura: `FileController.open_path` (menú Abrir…, Ctrl+O, «Abrir imagen…» y recientes convergen ahí) con `_confirm_discard` (Guardar/Descartar/Cancelar, una vez por intento; cancelar o fallar el guardado corta la apertura; un error al abrir deja el documento anterior). Lo que faltaba: distinguir documento y vista visible, los botones, no reabrir el archivo ya abierto y el texto del diálogo.
+
+| Archivo | Cambio |
+|---|---|
+| `app/navigation.py` (nuevo) | `ViewNavigation`/`CenterView`: vista pedida (inicio/editor) independiente del documento; ``visible(has_document)`` recibe el dato, no lo guarda |
+| `gui/components/nav_bar.py` (nuevo) | `NavBar`: botones 🏠 y ← (nunca a la vez) con tooltips «Volver al inicio» / «Volver al documento» |
+| `gui/components/tooltip.py` (nuevo) | `Tooltip` mínimo (sin dependencias; un fallo no afecta al botón) |
+| `gui/main_window.py` | `ViewNavigation`; `show_start`/`show_editor`/`show_document`; `_start_front` en lugar de `_snapshot is None` para elegir la vista; `NavBar` en la fila del encabezado (visible solo con documento; deshabilitada con tareas en curso); las herramientas del menú vuelven al editor antes de ejecutarse; `show_snapshot` pide el editor |
+| `app/controllers/file_controller.py` | `open_path`: si el archivo pedido es el del documento (origen o último destino, ruta normalizada) no reabre ni pregunta y pide a la vista mostrar el editor (`show_document`, opcional) |
+| `gui/components/dialogs.py` | el diálogo de cambios pendientes añade «¿Deseas guardar los cambios antes de continuar?» (los botones son los nativos Sí/No/Cancelar de Windows) |
+| `tests/test_navigation.py`, `tests/test_document_replacement.py` (nuevos) | lógica y flujos sin Tk, ejecutables sin display |
+| `tests/test_start_view.py` | pruebas de ventana de botones y navegación (necesitan tkinter y display) |
+| `README.md` | navegación y reemplazo seguro |
+
+Decisiones: (1) la barra de menús de Windows es nativa y no admite botones con tooltip, por lo que 🏠/← van en una barra de iconos justo debajo del menú, a la izquierda (no dentro de la barra nativa); (2) con documento abierto la vista de inicio conserva el diseño de v15 (sin encabezado ni barra de estado vacía); (3) elegir el archivo ya abierto con cambios pendientes solo vuelve al editor (no recarga: no sirve para «revertir»; para ello se abre otro archivo y se descartan los cambios).
+
+Sin cambios: `tools/`, `StartController`, `StartView`, `RecentFiles`, `ThumbnailService`, `ImagePanel`, `ViewportModel`, `ViewportRenderer`, el botón minimizar, el formato de recientes y el PDF del árbol.
+
+Validación en Windows de v16 (primera ejecución): 1221 passed, 2 failed, 4 skipped. Los dos fallos eran pruebas anteriores que describían comportamientos que v16 cambia a propósito: (1) `test_no_tool_buttons_remain_in_the_main_window_but_the_pipeline_history_does` no esperaba los botones de navegación 🏠/← (ahora se excluyen esos dos widgets concretos y se comprueba su texto; cualquier otro botón sigue fallando); (2) `test_reopening_the_same_file_fits_again` suponía que pedir el archivo ya abierto lo recarga y lo ajusta; la petición de v16 evita esa reapertura (el visor conserva su zoom). La prueba pasó a `test_reopening_the_same_file_does_not_reload_nor_change_the_view` y comprueba además que otro archivo sí se ajusta.
+
+Limitaciones: la detección de cambios sigue dependiendo de la etiqueta de las operaciones (dos operaciones con igual nombre y etiqueta serían indistinguibles); no hay «Cerrar documento»; las pruebas de `MainWindow`/botones/tooltip solo se pueden ejecutar en Windows (o con `xvfb`), no en el entorno de desarrollo.

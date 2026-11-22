@@ -25,7 +25,7 @@ Etiquetas: **HECHO** comprobado en código o en una ejecución aquí · **HIPÓT
 
 ## 2. Arquitectura encontrada
 
-(Detalle en `FASE1_AUDITORIA_LUMINECREATIVE.md` y `FASE2_INFORME_ARQUITECTONICO_LUMINECREATIVE.md`.)
+(Detalle en `FASE1_AUDITORIA_LUMINECREATIVE.md` y `architecture/FASE2_INFORME_ARQUITECTONICO_LUMINECREATIVE.md`.)
 
 Capas: GUI (`gui/`) → controladores (`app/controllers/`, `tools/remove/controller.py`) → servicios (`app/services/`) → motor (`core/`) → herramientas (`tools/`). Vistas por `Protocol` (`RemoveView`, `DesignView`, `FileView`). Una raíz Tk (`MainWindow`, `gui/main_window.py:82`) y dos `CTkToplevel`: `RemoveDialog` y `SizeResolutionDialog`.
 

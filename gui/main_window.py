@@ -31,6 +31,14 @@ Notas:
       que antes) para conservar zoom y encuadre, o si es una imagen nueva
       para ajustarla al área. Se decide aquí porque solo la ventana ve
       ambos snapshots.
+    - Espacio central: ``ImagePanel`` y ``StartView`` (pantalla de inicio con los recientes) ocupan la
+      MISMA celda y viven siempre; ``_sync_center_view`` pone delante uno u otro con ``tkraise``
+      según ``_snapshot is None``. Sin ``start_controller`` la ventana se comporta como antes.
+      Con el inicio delante se retiran el encabezado y la barra de estado vacía (``_sync_layout``).
+      Qué vista se ve lo decide ``ViewNavigation`` (vista pedida) junto con ``_snapshot`` (documento):
+      🏠 (``show_start``) y ← (``show_editor``) solo alternan la vista; el documento no se cierra,
+      ni se recarga, ni se descartan sus cambios, y el visor no se reconstruye.
+      El sondeo también entrega a la pantalla de inicio sus resultados (``process_pending``).
     - ``_poll`` re-programa el sondeo en un ``finally``: si un callback de
       resultado lanzara una excepción, el sondeo seguiría vivo (antes se
       detenía para siempre y la aplicación quedaba "ocupada").
@@ -39,9 +47,11 @@ from __future__ import annotations
 
 import customtkinter as ctk
 
-from app.controllers.design_controller import DesignController, StatusLevel
+from app.controllers.design_controller import DesignController, StatusLevel, user_visible_status
 from app.controllers.file_controller import FileController, UnsavedChoice
+from app.controllers.start_controller import StartController
 from app.interaction import Action
+from app.navigation import CenterView, ViewNavigation
 from app.services.file_service import SaveSuggestion
 from config.settings import Settings
 from core.models import ImageSnapshot
@@ -54,7 +64,9 @@ from gui.components.dialogs import (
     ask_unsaved_changes,
 )
 from gui.components.menu_bar import MenuBar, MenuCallbacks, bind_file_shortcuts
+from gui.components.nav_bar import NavBar
 from gui.panels.image_panel import ImagePanel
+from gui.panels.start_view import StartView
 from gui.panels.status_panel import StatusPanel
 from gui.panels.tools_panel import ToolsPanel
 from tools.remove import RemoveController, RemoveState
@@ -87,6 +99,7 @@ class MainWindow(ctk.CTk):
         controller: DesignController,
         settings: Settings,
         file_controller: FileController | None = None,
+        start_controller: StartController | None = None,
     ) -> None:
         ctk.set_appearance_mode(settings.appearance_mode)
         ctk.set_default_color_theme(settings.color_theme)
@@ -94,12 +107,16 @@ class MainWindow(ctk.CTk):
 
         self._controller = controller
         self._file_controller = file_controller
+        self._start_controller = start_controller
         self._closed = False
         self._size_resolution = SizeResolutionController(controller)
         self._remove: RemoveController | None = None  # sesión de Remove abierta (si la hay)
         self._remove_dialog: RemoveDialog | None = None
         self._settings = settings
         self._snapshot: ImageSnapshot | None = None
+        self._navigation = ViewNavigation()  # vista pedida (inicio/editor); el documento es ``_snapshot``
+        self._status_message_shown = False  # hay un aviso/error visible en la barra de estado
+        self._status_busy = False  # hay trabajo en curso (barra de progreso)
 
         self.title(settings.app_title)
         self.geometry(settings.window_size)
@@ -110,6 +127,18 @@ class MainWindow(ctk.CTk):
         self._build_header()
         self._image_panel = ImagePanel(self)
         self._image_panel.grid(row=1, column=0, padx=16, pady=8, sticky="nsew")
+        # La pantalla de inicio comparte la celda del visor (mismo espacio central): ambos viven
+        # siempre y ``_sync_center_view`` solo decide cuál va delante.
+        self._start_view: StartView | None = None
+        if start_controller is not None:
+            self._start_view = StartView(self, start_controller, settings.app_title)
+            self._start_view.grid(row=1, column=0, padx=16, pady=8, sticky="nsew")
+            start_controller.attach_view(self._start_view)
+
+        # Botones 🏠 / ← entre las dos vistas: en la misma fila que el encabezado, a la izquierda.
+        self._nav_bar = NavBar(self, self.show_start, self.show_editor)
+        self._nav_bar.grid(row=0, column=0, padx=16, pady=(16, 4), sticky="w")
+        self._nav_bar.grid_remove()  # sin pantalla de inicio no hay a dónde volver
 
         self._tools_panel = ToolsPanel(self)
         self._tools_panel.grid(row=2, column=0, padx=16, pady=8, sticky="ew")
@@ -123,6 +152,9 @@ class MainWindow(ctk.CTk):
 
         controller.interaction.subscribe(lambda _state: self._refresh_controls())
         self._refresh_controls()
+        self._sync_center_view()
+        if start_controller is not None:
+            start_controller.refresh()  # en segundo plano: no retrasa el arranque
         self.after(_POLL_MS, self._poll)
 
     def _build_menu(self) -> None:
@@ -138,11 +170,14 @@ class MainWindow(ctk.CTk):
                 save=save_action,
                 save_as=save_as_action,
                 exit=self._on_close,
-                tools=(
-                    ("Quitar fondo", self._on_remove),
-                    ("Semitono", self._controller.comic_effect),
-                    ("Tamaño y resolución…", self._on_size_resolution),
-                    ("Dar nitidez", self._controller.sharpen),
+                tools=tuple(
+                    (label, self._from_editor(action))
+                    for label, action in (
+                        ("Quitar fondo", self._on_remove),
+                        ("Semitono", self._controller.comic_effect),
+                        ("Tamaño y resolución…", self._on_size_resolution),
+                        ("Dar nitidez", self._controller.sharpen),
+                    )
                 ),
             ),
         )
@@ -153,11 +188,12 @@ class MainWindow(ctk.CTk):
 
     def _build_header(self) -> None:
         header = ctk.CTkFrame(self, fg_color="transparent")
+        self._header = header  # se oculta mientras se ve la pantalla de inicio (``_sync_layout``)
         header.grid(row=0, column=0, padx=16, pady=(16, 4), sticky="ew")
         header.columnconfigure(0, weight=1)
         ctk.CTkLabel(
             header,
-            text=self._settings.app_title.upper(),
+            text=self._settings.app_title,
             font=ctk.CTkFont(size=22, weight="bold"),
         ).grid(row=0, column=0)
         ctk.CTkLabel(
@@ -168,6 +204,8 @@ class MainWindow(ctk.CTk):
     def show_snapshot(self, snapshot: ImageSnapshot) -> None:
         keep_view = _continues_document(self._snapshot, snapshot)
         self._snapshot = snapshot
+        self._navigation.show_editor()  # una imagen nueva o procesada se ve en el editor
+        self._sync_center_view()
         self._image_panel.show(snapshot.image, keep_view=keep_view)
         self._tools_panel.set_operations([op.label for op in snapshot.operations])
         if self._file_controller is not None:
@@ -176,14 +214,20 @@ class MainWindow(ctk.CTk):
 
     def show_status(self, message: str, level: StatusLevel) -> None:
         self._status_panel.set_message(message, level)
+        self._status_message_shown = bool(user_visible_status(message, level))
+        self._sync_layout()
 
     def show_progress(self, event: ProgressEvent) -> None:
         if self._closed:
             return  # un evento tardío no debe tocar widgets de una ventana destruida
         self._status_panel.set_progress(event)
+        self._status_busy = True
+        self._sync_layout()
 
     def set_busy(self, busy: bool) -> None:
         self._status_panel.set_busy(busy)  # barra de progreso; los permisos los da InteractionState
+        self._status_busy = busy
+        self._sync_layout()
 
     # ---- FileView (lo que pide FileController) ----
     def ask_open_path(self) -> str | None:
@@ -206,6 +250,8 @@ class MainWindow(ctk.CTk):
 
     def exit_application(self) -> None:
         self._closed = True
+        if self._start_controller is not None:
+            self._start_controller.close()
         self.destroy()
 
     # ---- eventos de la GUI ----
@@ -257,6 +303,86 @@ class MainWindow(ctk.CTk):
             ),
         )
 
+    # ---- navegación inicio <-> editor (no toca el documento) ----
+    @property
+    def _has_document(self) -> bool:
+        return self._snapshot is not None
+
+    def show_start(self) -> None:
+        """🏠: muestra la pantalla de inicio. El documento y el visor siguen vivos y sin cambios."""
+        self._navigation.show_start()
+        self._sync_center_view()
+
+    def show_editor(self) -> None:
+        """←: vuelve al editor con el mismo documento (sin recargar nada ni reconstruir el visor)."""
+        self._navigation.show_editor()
+        self._sync_center_view()
+
+    def show_document(self) -> None:
+        """FileView opcional: ``FileController`` lo llama si se pide el archivo ya abierto."""
+        self.show_editor()
+
+    def _from_editor(self, action):
+        """Las herramientas actúan sobre el documento: se pasa al editor antes de lanzarlas."""
+
+        def run() -> None:
+            if self._has_document:
+                self.show_editor()
+            action()
+
+        return run
+
+    def _start_front(self) -> bool:
+        return self._navigation.visible(self._has_document) is CenterView.START
+
+    def _sync_center_view(self) -> None:
+        """Pone delante la pantalla de inicio (sin documento) o el visor (con documento).
+
+        La fuente de verdad es ``_snapshot``: ``None`` mientras no se haya abierto ninguna imagen.
+        No se crea ni se destruye nada: ``tkraise`` solo cambia el orden de apilado.
+        """
+        if self._start_view is None:
+            return
+        if self._start_front():
+            self._start_view.tkraise()
+        else:
+            self._image_panel.tkraise()
+        self._sync_layout()
+
+    def _sync_layout(self) -> None:
+        """Con la pantalla de inicio delante, ese panel ocupa todo el espacio central.
+
+        Solo en ese caso se retira el encabezado (nombre y autor: el nombre ya está en la barra de
+        título) y la barra de estado mientras no tenga nada que mostrar; si hay un aviso, un error
+        o trabajo en curso (p. ej. al abrir un archivo) la barra de estado vuelve a aparecer.
+        Con el visor delante todo queda como estaba. Solo cambia la distribución (grid_remove / grid).
+        """
+        if self._start_view is None:
+            return
+        start_front = self._start_front()
+        home = self._navigation.can_go_home(self._has_document)
+        back = self._navigation.can_go_back(self._has_document)
+        self._nav_bar.set_mode(home=home, back=back)
+        if home or back:
+            self._nav_bar.grid()
+        else:
+            self._nav_bar.grid_remove()
+        if start_front:
+            self._header.grid_remove()
+        else:
+            self._header.grid()
+        status_needed = (not start_front) or self._status_message_shown or self._status_busy
+        if status_needed:
+            self._status_panel.grid()
+        else:
+            self._status_panel.grid_remove()
+        if start_front:
+            bottom = 8 if status_needed else 16
+            top = 8 if back else 16  # la flecha de regreso ocupa la fila de arriba
+            self._start_view.grid_configure(pady=(top, bottom))
+        else:
+            self._start_view.grid_configure(pady=8)
+
     def _refresh_controls(self) -> None:
         """Lleva a la GUI lo que dice ``InteractionState``: menú y navegación del visor."""
         can = self._controller.can
@@ -268,10 +394,15 @@ class MainWindow(ctk.CTk):
             can_use_tools=has_image and can(Action.OPEN_TOOL),
         )
         self._image_panel.set_navigation_enabled(zoom=can(Action.ZOOM), pan=can(Action.PAN))
+        # Cambiar de vista no toca el documento, pero no se ofrece mientras algo está en curso
+        # (abrir, guardar, procesar o la sesión de Remove).
+        self._nav_bar.set_enabled(can(Action.OPEN_IMAGE))
 
     def _poll(self) -> None:
         try:
             self._controller.process_pending()
+            if self._start_controller is not None:
+                self._start_controller.process_pending()  # miniaturas y lista de recientes
         finally:
             if not self._closed:
                 self.after(_POLL_MS, self._poll)

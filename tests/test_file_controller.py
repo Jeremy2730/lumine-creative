@@ -22,7 +22,7 @@ from config.settings import Settings
 from core.exceptions import ImageSaveError
 from tools.image_loader import has_transparency
 
-TITLE = "Herramienta para Diseño"
+TITLE = "Lumine Creative"
 
 
 class FakeView:

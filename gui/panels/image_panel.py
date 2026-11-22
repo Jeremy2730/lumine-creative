@@ -176,6 +176,7 @@ class ImagePanel(ctk.CTkFrame):
         self._pan_enabled = True  # el panel no conoce políticas, solo estos dos permisos
         self._timings: deque[RenderTiming] = deque(maxlen=self._TIMING_HISTORY)
         self._chrome: dict[str, object] = {}  # último estado aplicado a los controles
+        self._toolbar_visible = True  # la barra de zoom se construye visible; ``_sync_chrome`` la oculta
 
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)
@@ -227,6 +228,7 @@ class ImagePanel(ctk.CTkFrame):
         self._cancel_pending_render()
         self._end_pan()
         width, height = image.size
+        self._reveal_toolbar()  # antes de medir: la barra le quita altura al área de la imagen
         viewport = self._viewport_size()
         if self._model is None:
             self._model = ViewportModel((width, height), viewport, **self._model_options())
@@ -318,6 +320,7 @@ class ImagePanel(ctk.CTkFrame):
     def _build_toolbar(self) -> None:
         bar = ctk.CTkFrame(self, fg_color="transparent")
         bar.grid(row=2, column=0, columnspan=2, pady=(8, 10))
+        self._toolbar = bar
 
         def button(text: str, command: Callable[[], None], width: int) -> SecondaryButton:
             widget = SecondaryButton(bar, text, command)
@@ -547,6 +550,7 @@ class ImagePanel(ctk.CTkFrame):
             if self._chrome.get(f"bar{axis}") != fraction:
                 bar.set(*fraction)
                 self._chrome[f"bar{axis}"] = fraction
+        self._set_toolbar_visible(model is not None)  # sin imagen no hay nada que acercar ni alejar
         text = "— %" if model is None else format_zoom_percent(model.zoom, self._pixel_ratio())
         self._set_chrome("label", text, lambda: self._zoom_label.configure(text=text))
         enabled = {
@@ -558,6 +562,31 @@ class ImagePanel(ctk.CTkFrame):
         for widget, on in enabled.items():
             state = "normal" if on else "disabled"
             self._set_chrome(id(widget), state, lambda w=widget, s=state: w.configure(state=s))
+
+    def _set_toolbar_visible(self, visible: bool) -> None:
+        """Muestra u oculta la barra de zoom. Oculta no ocupa espacio (``grid_remove``): sin imagen
+        el área de visualización ocupa todo el panel. Idempotente."""
+        if self._toolbar_visible == visible:
+            return
+        self._toolbar_visible = visible
+        if visible:
+            self._toolbar.grid()  # recupera la posición y los márgenes que recordó ``grid_remove``
+        else:
+            self._toolbar.grid_remove()
+
+    def _reveal_toolbar(self) -> None:
+        """Hace visible la barra ANTES de calcular el tamaño del área de la imagen.
+
+        Si el panel ya está en pantalla se procesa la geometría pendiente para que la medida sea la
+        definitiva (si no, la primera imagen se dibujaría con el área sin barra y se reajustaría
+        después). Si todavía no está en pantalla (p. ej. el visor de Remove, que muestra la imagen
+        mientras construye su ventana) no hay nada que medir y no se fuerza ninguna actualización.
+        """
+        if self._toolbar_visible:
+            return
+        self._set_toolbar_visible(True)
+        if self.winfo_ismapped():
+            self.update_idletasks()
 
     def _show_bar(self, axis: int, visible: bool) -> None:
         if self._bar_visible[axis] == visible:

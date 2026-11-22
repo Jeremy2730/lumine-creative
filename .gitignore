@@ -1,45 +1,46 @@
-# Python
+# --- Python ---
 __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+htmlcov/
 
-# Entornos virtuales
+# --- Entornos virtuales ---
 .venv/
 venv/
 env/
 
-# IDE y sistema
+# --- Registros y resultados de ejecución ---
+logs/
+*.log
+
+# --- Modelos de rembg (se descargan solos; pesados) ---
+.u2net/
+*.onnx
+*.pth
+
+# --- Respaldos y copias de seguridad (no versionar) ---
+# Carpetas de respaldo de versiones anteriores dentro del proyecto.
+/lumine creative/
+/LumineCreative/
+/**/luminecreative/
+/respaldo*/
+/backup*/
+*.bak
+*.orig
+*.rej
+*.zip
+*.tmp
+*~
+
+# --- Editores y sistema operativo ---
 .idea/
 .vscode/
 .DS_Store
 Thumbs.db
 desktop.ini
 
-# Logs y temporales
-logs/
-*.log
-*.tmp
-*.temp
-*~
-
-# Modelos de IA
-.u2net/
-*.onnx
-*.pth
-*.pt
-
-# Respaldos y archivos comprimidos
-luminecreative/
-lumine creative/
-respaldo*/
-backup*/
-*.bak
-*.orig
-*.rej
-
-# Archivos de distribución
-dist/
-build/
+/lumine creative/

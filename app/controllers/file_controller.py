@@ -34,6 +34,7 @@ Notas:
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Literal, Protocol
@@ -42,6 +43,7 @@ from app.controllers.design_controller import DesignController, StatusLevel
 from app.interaction import Action
 from app.services.document_state import DocumentState
 from app.services.file_service import FileService, OpenResult, SaveResult, SaveSuggestion
+from app.services.recent_files import RecentFiles
 from core.exceptions import DesignToolError, NoImageLoadedError
 from core.models import ImageSnapshot
 
@@ -79,11 +81,17 @@ class FileView(Protocol):
 
 class FileController:
     def __init__(
-        self, design: DesignController, service: FileService, app_title: str
+        self,
+        design: DesignController,
+        service: FileService,
+        app_title: str,
+        recent_files: RecentFiles | None = None,
     ) -> None:
         self._design = design
         self._service = service
         self._app_title = app_title
+        self._recent_files = recent_files  # historial de aperturas; sin él no se registra nada
+        self._opened_listener: Callable[[Path], None] | None = None  # avisa tras registrar una apertura
         self._document: DocumentState | None = None
         self._view: FileView | None = None
 
@@ -94,6 +102,15 @@ class FileController:
     @property
     def document(self) -> DocumentState | None:
         return self._document
+
+    @property
+    def recent_files(self) -> RecentFiles | None:
+        """El historial que usa este controlador (la pantalla de inicio lo lee, no lo duplica)."""
+        return self._recent_files
+
+    def set_opened_listener(self, listener: Callable[[Path], None] | None) -> None:
+        """``listener(path)`` se llama tras abrir bien un archivo y anotarlo en el historial."""
+        self._opened_listener = listener
 
     @property
     def has_document(self) -> bool:
@@ -129,11 +146,35 @@ class FileController:
             self.open_path(path)
 
     def open_path(self, path: str | Path) -> None:
-        """Único punto de entrada para abrir un archivo (menú, atajo, futuras vías)."""
+        """Único punto de entrada para abrir un archivo (menú, atajo, «Abrir imagen…», recientes).
+
+        La protección de cambios pendientes vive aquí, una sola vez por intento de apertura. Si el
+        archivo pedido es el que ya está abierto no se reabre ni se pregunta nada: solo se vuelve a
+        mostrar el editor (los cambios pendientes quedan intactos).
+        """
         if not self._design.can(Action.OPEN_IMAGE):
             self._warn_busy()
             return
-        self._confirm_discard(lambda: self._start_open(Path(path)))
+        target = Path(path)
+        if self._is_current_document(target):
+            self._reveal_document()
+            return
+        self._confirm_discard(lambda: self._start_open(target))
+
+    def _is_current_document(self, path: Path) -> bool:
+        """True si ``path`` es el archivo del documento abierto (su origen o su último destino)."""
+        document = self._document
+        if document is None or self._service.current_snapshot() is None:
+            return False
+        key = os.path.normcase(os.path.abspath(path))
+        known = [document.origin_path] + ([document.save_path] if document.save_path else [])
+        return any(os.path.normcase(os.path.abspath(p)) == key for p in known)
+
+    def _reveal_document(self) -> None:
+        """Pide a la vista (si lo sabe hacer) que muestre el editor con el documento actual."""
+        show = getattr(self._view, "show_document", None)
+        if callable(show):
+            show()
 
     def save(self) -> None:
         self._save_flow(on_saved=None)
@@ -185,7 +226,10 @@ class FileController:
             view.show_status(
                 f"✅ Imagen cargada: {path.name} ({width} × {height} px)", StatusLevel.SUCCESS
             )
+            if result.notes:  # limitaciones de la apertura: se avisan siempre (nivel visible)
+                view.show_status("⚠️ " + " ".join(result.notes), StatusLevel.WARNING)
             self._refresh_title()
+            self._remember_opened(path)  # solo aquí: la imagen ya se abrió y se mostró bien
 
         self._design.run_task(
             start="📂 Abriendo imagen...",
@@ -193,6 +237,21 @@ class FileController:
             on_success=done,
             error="❌ No se pudo abrir la imagen.",
         )
+
+    def _remember_opened(self, path: Path) -> None:
+        """Anota ``path`` en el historial de recientes. Nunca interrumpe la apertura."""
+        if self._recent_files is None:
+            return
+        try:
+            recorded = self._recent_files.record(path)
+        except Exception:  # el historial es un extra: un fallo suyo no debe romper abrir
+            logger.warning("No se pudo registrar %s en recientes.", path, exc_info=True)
+            return
+        if recorded and self._opened_listener is not None:
+            try:
+                self._opened_listener(path)
+            except Exception:  # quien escucha (la pantalla de inicio) tampoco debe romper abrir
+                logger.warning("Falló el aviso de apertura de %s.", path, exc_info=True)
 
     # ---- guardar ----
     def _can_save(self) -> bool:

@@ -22,8 +22,11 @@ import logging
 
 from app.controllers.design_controller import DesignController
 from app.controllers.file_controller import FileController
+from app.controllers.start_controller import StartController
 from app.services.file_service import FileService
 from app.services.processing_service import ProcessingService
+from app.services.recent_files import FILE_NAME as RECENT_FILES_NAME, RecentFiles
+from app.services.thumbnails import ThumbnailService
 from app.services.task_runner import BackgroundTaskRunner
 from app.services.tool_registry import ToolRegistry
 from config.logging_config import setup_logging
@@ -101,6 +104,21 @@ def build_controller(settings: Settings | None = None) -> DesignController:
     )
 
 
+def build_thumbnail_service(settings: Settings | None = None) -> ThumbnailService:
+    """Servicio de miniaturas con la caché y los límites de ``settings``.
+
+    Independiente de ``RecentFiles`` y de ``build_controllers``: la futura pantalla de inicio lo
+    construye y coordina ambos. No crea carpetas ni toca el disco hasta la primera miniatura.
+    """
+    settings = settings or get_settings()
+    return ThumbnailService(
+        settings.thumbnails_dir,
+        max_size=settings.thumbnail_max_size,
+        max_cache_bytes=settings.thumbnail_cache_max_bytes,
+        jpeg_quality=settings.thumbnail_jpeg_quality,
+    )
+
+
 def build_controllers(
     settings: Settings | None = None,
     session_manager: RembgSessionManager | None = None,
@@ -114,8 +132,36 @@ def build_controllers(
     loader = build_image_loader(settings)
     service = build_processing_service(settings, loader, session_manager)
     design = DesignController(service=service, runner=BackgroundTaskRunner())
-    files = FileController(design, FileService(loader, service), settings.app_title)
+    recent_files = RecentFiles(
+        settings.data_dir / RECENT_FILES_NAME, max_entries=settings.recent_files_limit
+    )
+    files = FileController(
+        design, FileService(loader, service), settings.app_title, recent_files=recent_files
+    )
     return design, files
+
+
+def build_start_controller(
+    settings: Settings, file_controller: FileController
+) -> StartController | None:
+    """Controlador de la pantalla de inicio sobre los servicios YA creados por la aplicación.
+
+    Usa el ``RecentFiles`` de ``file_controller`` (no crea otro), el servicio de miniaturas de
+    ``build_thumbnail_service`` y abre archivos con ``FileController.open_path`` /
+    ``open_dialog``. Registra su ``notify_opened`` para refrescar la lista tras cada apertura.
+    Devuelve ``None`` si no hay historial (no hay nada que mostrar).
+    """
+    recent_files = file_controller.recent_files
+    if recent_files is None:
+        return None
+    start = StartController(
+        recent_files,
+        build_thumbnail_service(settings),
+        open_path=file_controller.open_path,
+        open_dialog=file_controller.open_dialog,
+    )
+    file_controller.set_opened_listener(start.notify_opened)
+    return start
 
 
 class DesignApplication:
@@ -133,7 +179,10 @@ class DesignApplication:
         from gui.main_window import MainWindow  # import diferido: solo aquí se toca la GUI
 
         window = MainWindow(
-            controller=controller, settings=self._settings, file_controller=file_controller
+            controller=controller,
+            settings=self._settings,
+            file_controller=file_controller,
+            start_controller=build_start_controller(self._settings, file_controller),
         )
         controller.attach_view(window)
         file_controller.attach_view(window)

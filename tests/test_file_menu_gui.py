@@ -35,7 +35,7 @@ from tests.test_remove_controller import lumine_free
 from tools.remove import RemoveController, RemoveState
 from tools.remove.dialog import RemoveDialog
 
-TITLE = "Herramienta para Diseño"
+TITLE = "Lumine Creative"
 
 # Estados de modificadores de X11/Tk: Shift=0x1, BloqMayús=0x2, Control=0x4.
 CTRL, CTRL_SHIFT, CTRL_CAPS, CTRL_SHIFT_CAPS = 0x4, 0x5, 0x6, 0x7
@@ -197,14 +197,18 @@ def layout(ui):
 
 
 def test_no_tool_buttons_remain_in_the_main_window_but_the_pipeline_history_does(ui):
-    # Los únicos botones permitidos son los 4 controles de zoom del visor (ImagePanel._buttons).
-    # Se excluyen ESOS widgets concretos, no «los botones del visor» en general: cualquier otro
-    # CTkButton (p. ej. un botón de herramienta) sigue haciendo fallar la prueba.
+    # Los únicos botones permitidos son los 4 controles de zoom del visor (ImagePanel._buttons) y
+    # los 2 de navegación entre Inicio y editor (NavBar: 🏠 y ←; no son herramientas). Se excluyen
+    # ESOS widgets concretos: cualquier otro CTkButton (p. ej. un botón de herramienta) sigue
+    # haciendo fallar la prueba.
     zoom_controls = list(ui.win._image_panel._buttons)
     assert [b.cget("text") for b in zoom_controls] == ["−", "+", "Ajustar", "100 %"]
+    nav_controls = [ui.win._nav_bar.home_button, ui.win._nav_bar.back_button]
+    assert [b.cget("text") for b in nav_controls] == ["🏠", "←"]
+    allowed = zoom_controls + nav_controls
     buttons = [w for w in widgets_of(ui.win) if isinstance(w, ctk.CTkButton)]
-    assert all(any(b is z for b in buttons) for z in zoom_controls)  # los controles de zoom siguen ahí
-    assert [b.cget("text") for b in buttons if not any(b is z for z in zoom_controls)] == []
+    assert all(any(b is z for b in buttons) for z in allowed)  # siguen ahí
+    assert [b.cget("text") for b in buttons if not any(b is z for z in allowed)] == []
     texts = [w.cget("text") for w in widgets_of(ui.win._tools_panel) if isinstance(w, ctk.CTkLabel)]
     assert "Pipeline / procesos aplicados" in texts and "Herramientas" not in texts
 
