@@ -46,18 +46,41 @@ Notas:
       porcentaje.
     - Una instancia = una sesión: tras CLOSED no se reutiliza. Todo ocurre en el
       hilo principal (los callbacks llegan por ``drain()``).
+    - CAPAS (sin Tk; la ventana todavía no las muestra): al abrir se crea una pila con la capa
+      «Original» (``LayerStack.from_image``: comparte la imagen del documento, que no se
+      modifica; si no es RGBA se convierte a una imagen nueva, sin más copias) y un
+      ``LayersController`` cuyo ``composite_sink`` es ``show_image`` de la ventana (el visor
+      que Remove ya tiene). El resultado de RMBG entra como capa «Sin fondo» encima de
+      «Original», que se oculta; la nueva queda activa. La pila vive solo mientras dura la
+      sesión (sin persistencia) y se libera al cerrar.
+    - ``can_ok`` (OK): COMPLETED con resultado Y al menos una capa VISIBLE cuyos píxeles son los del
+      resultado de RMBG (la capa «Sin fondo» o un duplicado suyo: comparten la imagen). Se mira la
+      estructura de la pila, NO la identidad de la imagen compuesta (el compositor puede devolver
+      un objeto nuevo aunque lo visible no cambie, p. ej. con una capa vacía encima). Si el
+      resultado se oculta o se elimina no hay nada que aplicar y OK se deshabilita.
+      Límite conocido: si alguna capa opaca visible tapa por completo al resultado, OK sigue
+      activo y confirma lo que se ve (la condición es estructural, no compara píxeles).
+    - OK confirma la COMPOSICIÓN actual con el mismo ``commit_preview`` (mismo ``base_revision`` y
+      operación aplicada que el resultado de RMBG).
+    - ``has_layer_changes``: indicador independiente de ``has_pending_changes`` (que sigue siendo
+      ``can_ok``) y de ``DocumentState.has_unsaved_changes``: la pila difiere de la que había al abrir
+      (crear, duplicar, eliminar, renombrar, ocultar/mostrar, ordenar). Seleccionar no cuenta.
+      La X pide confirmación si hay un resultado sin confirmar O cambios de capas.
 """
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from enum import Enum
 from typing import Any, Callable, Protocol
 
 from PIL import Image
 
 from app.controllers.design_controller import DesignController, StatusLevel
+from app.controllers.layers_controller import LayersController
 from app.interaction import Action, InteractionState, Scope
 from core.exceptions import DesignToolError
+from core.layers import RESULT_LAYER_NAME, LayerError, LayerEventKind, LayerStack
 from core.models import PreviewResult
 from core.progress import ProgressEvent
 
@@ -100,6 +123,9 @@ _MSG_DONE = "Procesamiento completado. Pulsa OK para aplicar el resultado o Canc
 _MSG_ERROR = "Error durante el procesamiento. Puedes volver a intentarlo o pulsar Cancelar."
 _MSG_CLOSE_REFUSED = "Usa «Cancelar» para descartar o «OK» para aplicar el resultado."
 _MSG_COMMIT_ERROR = "No se pudo aplicar el resultado."
+_MSG_LAYERS_UNAVAILABLE = "No se pudo preparar la imagen para Remove."
+_MSG_LAYERS_FULL = "Elimina una capa para poder quitar el fondo (máximo de capas alcanzado)."
+_MSG_RESULT_AS_LAYER = "No se pudo añadir el resultado como capa."
 
 # Texto de estado por etapa de RMBG; el resto de etapas muestra el mensaje que ellas mismas informan.
 _STAGE_MESSAGES = {"Imagen": "Preparando imagen…", "Inferencia": "Eliminando fondo…"}
@@ -114,6 +140,12 @@ class RemoveController:
         self._result: PreviewResult | None = None
         self._opened = False
         self._last_progress_text: str | None = None
+        self._layers: LayersController | None = None
+        self._layers_baseline: tuple | None = None  # firma de la pila al abrir
+        self._base_auto_hidden: int | None = None  # id de «Original» mientras siga oculta por la aplicación
+        self._result_image: Image.Image | None = None  # píxeles del resultado dentro de la pila
+        self._unsubscribe_layers: Callable[[], None] = lambda: None
+        self._last_can_ok = False
 
     # ---- consulta ----
     @property
@@ -134,8 +166,24 @@ class RemoveController:
 
     @property
     def can_ok(self) -> bool:
-        """OK solo con un resultado terminado y sin tarea en curso."""
-        return self._opened and self._state is RemoveState.COMPLETED and self._result is not None
+        """OK solo con un resultado terminado, sin tarea en curso, y con el resultado VISIBLE en la pila."""
+        return (
+            self._opened
+            and self._state is RemoveState.COMPLETED
+            and self._result is not None
+            and self._result_is_visible()
+        )
+
+    @property
+    def layers(self) -> LayersController | None:
+        """Controlador de las capas de la sesión (``None`` antes de abrir y tras cerrar)."""
+        return self._layers
+
+    @property
+    def has_layer_changes(self) -> bool:
+        """La pila de capas difiere de la del momento de abrir (sin contar la capa activa)."""
+        layers = self._layers
+        return layers is not None and layers.stack.signature() != self._layers_baseline
 
     @property
     def has_pending_changes(self) -> bool:
@@ -177,7 +225,17 @@ class RemoveController:
             return False
         if not self._design.interaction.enter_workspace(TOOL_NAME):
             return False
+        try:  # la capa «Original» comparte la imagen del documento (no se copia ni se modifica)
+            stack = LayerStack.from_image(snapshot.image)
+        except Exception:  # noqa: BLE001 - sin pila no hay sesión: Lumine queda libre
+            logger.exception("No se pudo crear la pila de capas de Remove")
+            self._design.interaction.leave_workspace()
+            self._design.warn(_MSG_LAYERS_UNAVAILABLE)
+            return False
         self._original = snapshot.image  # solo lectura: ni el visor ni preview la modifican
+        self._layers = LayersController(stack, composite_sink=self._show_composite)
+        self._layers_baseline = stack.signature()
+        self._unsubscribe_layers = stack.subscribe(self._on_layer_event)
         self._opened = True
         return True
 
@@ -195,6 +253,9 @@ class RemoveController:
         """«Quitar fondo»: lanza RMBG (vista previa, sin confirmar). ``False`` si no procede."""
         if not self.can_run:
             return False
+        if self._layers is not None and self._layers.stack.is_full:
+            self._status(_MSG_LAYERS_FULL, StatusLevel.WARNING)  # el resultado no tendría dónde entrar
+            return False
         previous = self._state
         self._last_progress_text = None
         self._set(RemoveState.PROCESSING)
@@ -210,9 +271,11 @@ class RemoveController:
         if not self.can_ok:
             return False
         result = self._result
-        assert result is not None
+        assert result is not None and self._layers is not None
         try:
-            snapshot = self._design.commit_preview(result, TOOL_NAME)
+            # Se confirma lo que se ve: la composición (con solo «Sin fondo» visible es el propio resultado).
+            final = replace(result, image=self._layers.composite())
+            snapshot = self._design.commit_preview(final, TOOL_NAME)
         except Exception as exc:  # noqa: BLE001 - se registra y se informa; el documento queda intacto
             logger.exception("No se pudo confirmar el resultado de Remove")
             self._commit_failed(exc)
@@ -247,7 +310,7 @@ class RemoveController:
         if self._state is RemoveState.PROCESSING:
             self._alert()
             return False
-        if self.has_pending_changes and not confirm_discard():
+        if (self.has_pending_changes or self.has_layer_changes) and not confirm_discard():
             return False
         self.cancel()  # el estado pudo cambiar mientras se preguntaba: cancel() lo comprueba
         return True
@@ -280,10 +343,27 @@ class RemoveController:
     def _on_result(self, preview: Any) -> None:
         if self._state is RemoveState.CLOSED:
             return
+        layers = self._layers
+        if layers is None:  # no debería ocurrir: la pila existe mientras la sesión está abierta
+            self._set(RemoveState.ERROR)
+            self._status(_MSG_RESULT_AS_LAYER, StatusLevel.ERROR)
+            return
+        layers.set_enabled(True)  # estaba bloqueada mientras RMBG trabajaba
+        # El resultado entra como capa «Sin fondo» (Original se oculta, la nueva queda activa) y la
+        # composición llega a la ventana por el sink: un solo repintado del visor.
+        base_id = layers.stack.base_id
+        base_was_visible = base_id is not None and layers.stack.get(base_id).visible
+        if not layers.add_result_layer(preview.image, RESULT_LAYER_NAME) or layers.stack.active is None:
+            self._set(RemoveState.ERROR)
+            self._status(_MSG_RESULT_AS_LAYER, StatusLevel.ERROR)
+            return
         self._result = preview
+        # Solo es «ocultada por la aplicación» si estaba visible antes y la inserción la dejó oculta;
+        # si el usuario ya la había ocultado, es decisión suya. Si luego toca su ojo, se anula.
+        hidden_now = base_id is not None and not layers.stack.get(base_id).visible
+        self._base_auto_hidden = base_id if base_was_visible and hidden_now else None
+        self._result_image = layers.stack.active.image  # puede ser una conversión de ``preview.image``
         self._set(RemoveState.COMPLETED)
-        if self._view is not None:
-            self._view.show_image(preview.image, keep_view=True)
         self._status(_MSG_DONE, StatusLevel.SUCCESS)
 
     def _on_error(self, exc: Exception) -> None:
@@ -297,9 +377,8 @@ class RemoveController:
     def _commit_failed(self, exc: Exception) -> None:
         message = exc.display_message(_MSG_COMMIT_ERROR) if isinstance(exc, DesignToolError) else _MSG_COMMIT_ERROR
         self._result = None  # un resultado que no se pudo aplicar no se vuelve a ofrecer
+        self._discard_result_layers()  # retira solo el resultado y entrega al visor la composición real
         self._set(RemoveState.ERROR)
-        if self._view is not None and self._original is not None:
-            self._view.show_image(self._original, keep_view=True)
         self._status(message, StatusLevel.ERROR)
 
     def _alert(self) -> None:
@@ -313,6 +392,7 @@ class RemoveController:
         self._state = RemoveState.CLOSED
         self._result = None
         self._original = None
+        self._release_layers()  # la memoria de la sesión (capas, resultado) se libera al cerrar
         try:
             if view is not None:
                 view.close()
@@ -323,7 +403,85 @@ class RemoveController:
 
     def _set(self, state: RemoveState) -> None:
         self._state = state
+        if self._layers is not None:  # con RMBG trabajando el panel de capas no se puede tocar
+            self._layers.set_enabled(state is not RemoveState.PROCESSING)
+        self._last_can_ok = self.can_ok
         self._changed()
+
+    # ---- capas ----
+    def _show_composite(self, image: Image.Image) -> None:
+        """``composite_sink`` de la pila: la composición va al visor que la ventana ya tiene."""
+        if self._view is not None:
+            self._view.show_image(image, keep_view=True)
+
+    def _result_is_visible(self) -> bool:
+        """Hay una capa visible con los píxeles del resultado de RMBG (la «Sin fondo» o un duplicado).
+
+        Se compara la imagen GUARDADA en las capas (los duplicados la comparten y nunca se modifica
+        en el sitio), no la composición: ver las notas del módulo."""
+        layers, wanted = self._layers, self._result_image
+        if layers is None or wanted is None:
+            return False
+        return any(layer.visible and layer.image is wanted for layer in layers.stack.layers)
+
+    def _on_layer_event(self, _event) -> None:
+        """Un cambio en la pila: OK se habilita o deshabilita al instante (solo si cambió de verdad)."""
+        if _event.kind is LayerEventKind.VISIBILITY and _event.layer_id == self._base_auto_hidden:
+            self._base_auto_hidden = None  # el usuario decidió sobre «Original»: ya no es cosa de la aplicación
+        if self._state is not RemoveState.COMPLETED:
+            return
+        can_ok = self.can_ok
+        if can_ok != self._last_can_ok:
+            self._last_can_ok = can_ok
+            self._changed()
+
+    def _discard_result_layers(self) -> None:
+        """Retira de la pila las capas con los píxeles del resultado (y sus duplicados) y deja el visor
+        mostrando la composición REAL de lo que queda.
+
+        - Las demás capas se conservan tal cual (nombres, orden, visibilidad, modificaciones).
+        - «Original» solo se vuelve a mostrar si sigue como la dejó la propia aplicación al ocultarla
+          al llegar el resultado (``_base_auto_hidden``, se anula en cuanto el usuario toca su ojo): si cambió su visibilidad después,
+          esa decisión se respeta.
+        - La imagen mostrada sale del compositor. Única particularidad: si lo que se ve es solo
+          «Original», se entrega el objeto del documento (mismos píxeles, sin la copia RGBA de un
+          documento RGB), que es lo que el visor tenía antes de procesar.
+        """
+        layers, wanted = self._layers, self._result_image
+        auto_hidden, self._base_auto_hidden = self._base_auto_hidden, None
+        self._result_image = None
+        if layers is None or wanted is None:
+            return
+        stack = layers.stack
+        layers.set_composite_sink(None)  # un solo repintado, al final y con el estado completo
+        try:
+            for layer in [l for l in stack.layers if l.image is wanted]:
+                try:
+                    stack.remove(layer.id)
+                except LayerError:  # era la única capa: se queda
+                    pass
+            if auto_hidden is not None:
+                try:
+                    stack.set_visible(auto_hidden, True)
+                except LayerError:  # el usuario la eliminó
+                    pass
+        finally:
+            layers.set_composite_sink(self._show_composite)
+        image = layers.composite()
+        base_image = stack.layers[0].image if len(stack) else None
+        if image is base_image and self._original is not None:
+            image = self._original
+        self._show_composite(image)
+
+    def _release_layers(self) -> None:
+        layers, self._layers = self._layers, None
+        self._unsubscribe_layers()
+        self._unsubscribe_layers = lambda: None
+        self._layers_baseline = None
+        self._result_image = None
+        self._base_auto_hidden = None
+        if layers is not None:
+            layers.close()
 
     def _changed(self) -> None:
         if self._view is not None:

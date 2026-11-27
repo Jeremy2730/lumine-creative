@@ -465,16 +465,44 @@ def settle(env, condition, timeout=3.0):
 
 
 @windows_only
-def test_remove_title_bar_has_maximize_but_no_minimize_button(env):
+def test_remove_title_bar_has_maximize_but_no_minimize_button(env, monkeypatch):
+    """Maximizar permitido y minimizar no disponible, en el HWND real de la ventana (el que
+    ``enable_maximize`` modifica). Las aserciones son las de siempre; si fallan, el mensaje dice qué
+    HWND se leyó, su estilo, si ``enable_maximize`` se llamó, qué devolvió y qué estilo había justo
+    después de llamarla (para distinguir «no se aplicó» de «Windows/Tk lo deshizo después»)."""
     import ctypes
 
+    user32 = ctypes.windll.user32
     d = env.dialog
+    trace = []
+    real_enable = dialog_module.enable_maximize
+
+    def spy(widget):
+        result = real_enable(widget)
+        hwnd = user32.GetParent(widget.winfo_id()) or widget.winfo_id()
+        trace.append((result, hwnd, user32.GetWindowLongW(hwnd, -16) & 0xFFFFFFFF))
+        return result
+
+    monkeypatch.setattr(dialog_module, "enable_maximize", spy)
     d.update()
     settle(env, lambda: d._setup_job is None)
-    user32 = ctypes.windll.user32
-    style = user32.GetWindowLongW(user32.GetParent(d.winfo_id()), -16) & 0xFFFFFFFF
-    assert style & 0x00010000  # WS_MAXIMIZEBOX
-    assert not style & 0x00020000  # WS_MINIMIZEBOX
+    settle(env, lambda: False, timeout=0.3)  # deja pasar cualquier trabajo diferido de CustomTkinter/Tk
+    inner = d.winfo_id()
+    parent = user32.GetParent(inner)
+    root_hwnd = user32.GetAncestor(inner, 2)  # GA_ROOT
+
+    def style_of(hwnd):
+        return user32.GetWindowLongW(hwnd, -16) & 0xFFFFFFFF if hwnd else None
+
+    report = (
+        f"winfo_id={inner:#x} style={style_of(inner):#x}; GetParent={parent:#x} style={style_of(parent):#x}; "
+        f"GetAncestor(GA_ROOT)={root_hwnd:#x} style={style_of(root_hwnd):#x}; "
+        f"llamadas a enable_maximize (resultado, hwnd, estilo justo después)="
+        f"{[(r, hex(h), hex(st)) for r, h, st in trace]}"
+    )
+    style = style_of(user32.GetParent(inner))
+    assert style & 0x00010000, "falta WS_MAXIMIZEBOX. " + report
+    assert not style & 0x00020000, "hay WS_MINIMIZEBOX. " + report
 
 
 @windows_only
@@ -538,3 +566,159 @@ def test_the_remove_viewer_keeps_its_zoom_toolbar_from_the_start(env):
     panel = env.dialog._viewer
     assert panel._toolbar.winfo_manager() == "grid"
     assert [b.cget("text") for b in panel._buttons] == ["−", "+", "Ajustar", "100 %"]
+
+
+# ---------------------------------------------------------------- etapa 5b: panel de capas en la ventana
+def _descendants(widget):
+    for child in widget.winfo_children():
+        yield child
+        yield from _descendants(child)
+
+
+def _shown(d):
+    return d._viewer._renderer._source
+
+
+def _panel_states(d):
+    p = d._layers_panel
+    buttons = (p.new_button, p.duplicate_button, p.delete_button, p.up_button, p.down_button)
+    return [option(b, "state") for b in buttons] + [option(p.row_widget(i).eye_button, "state") for i in p.row_ids]
+
+
+def test_layers_panel_sits_right_of_the_only_viewer_and_bottom_spans_both_columns(env):
+    from gui.panels.image_panel import ImagePanel
+    from gui.panels.layers_panel import PANEL_WIDTH, LayersPanel
+
+    d = env.dialog
+    d.update()
+    panel = d._layers_panel
+    assert isinstance(panel, LayersPanel) and panel.master is d
+    assert int(panel.grid_info()["column"]) == 1 and int(d._viewer.grid_info()["column"]) == 0
+    assert panel.winfo_width() == panel._apply_widget_scaling(PANEL_WIDTH) or abs(panel.winfo_width() - panel._apply_widget_scaling(PANEL_WIDTH)) <= 2
+    assert panel.winfo_rootx() >= d._viewer.winfo_rootx() + d._viewer.winfo_width()
+    viewers = [w for w in _descendants(d) if isinstance(w, ImagePanel)]
+    assert viewers == [d._viewer]  # un único visor
+    bottom = d._message.master
+    assert int(bottom.grid_info()["columnspan"]) == 2
+    assert option(d._run_button, "state") == "normal"  # los controles inferiores siguen ahí
+
+
+def test_original_is_listed_and_rmbg_adds_sin_fondo_with_original_hidden(env):
+    d, s = env.dialog, env.remove.layers.stack
+    assert d._layers_panel.row_ids == (s.base_id,)
+    start_run(env)
+    env.op.gate.set()
+    pump(env, lambda: env.remove.state is RemoveState.COMPLETED)
+    d.update()
+    ids = d._layers_panel.row_ids
+    assert len(ids) == 2 and s.get(ids[0]).name == "Sin fondo" and s.get(ids[1]).name == "Original"
+    assert s.get(s.base_id).visible is False and s.active_id == ids[0]
+    assert _shown(d) is s.get(ids[0]).image
+
+
+def test_panel_is_blocked_while_rmbg_works_and_free_afterwards(env):
+    d = env.dialog
+    assert "disabled" not in _panel_states(d)[:2] + _panel_states(d)[5:]
+    start_run(env)
+    assert set(_panel_states(d)) == {"disabled"}
+    env.op.gate.set()
+    pump(env, lambda: env.remove.state is RemoveState.COMPLETED)
+    d.update()
+    assert option(d._layers_panel.new_button, "state") == "normal"
+
+
+def test_eye_button_recomposes_the_single_viewer_and_selection_does_not(env):
+    d = env.dialog
+    start_run(env)
+    env.op.gate.set()
+    pump(env, lambda: env.remove.state is RemoveState.COMPLETED)
+    d.update()
+    top, base = d._layers_panel.row_ids
+    shown = _shown(d)
+    # Contrato de 5a: la capa «Sin fondo» que añade RMBG ya es un cambio de capas. Lo que se comprueba
+    # es que SELECCIONAR no lo modifica: se captura el valor ANTES de cambiar la selección.
+    changes_before = env.remove.has_layer_changes
+    assert changes_before is True
+    d._layers_panel.row_widget(base).activate()  # solo selección
+    d.update()
+    assert env.remove.layers.stack.active_id == base
+    assert _shown(d) is shown  # la composición del visor no cambia
+    assert env.remove.has_layer_changes is changes_before  # exactamente el valor anterior
+    d._layers_panel.row_widget(base).eye_button.invoke()  # Original visible: nueva composición
+    d.update()
+    assert _shown(d) is not shown
+
+
+def test_selection_alone_is_not_a_layer_change_in_a_fresh_session(env):
+    d, lc = env.dialog, env.remove.layers
+    assert env.remove.has_layer_changes is False
+    lc.new_layer()
+    new_id, base = lc.stack.active_id, lc.stack.base_id
+    d.update()
+    before = env.remove.has_layer_changes
+    d._layers_panel.row_widget(base).activate()
+    d._layers_panel.row_widget(new_id).activate()
+    d.update()
+    assert env.remove.has_layer_changes is before is True  # la nueva capa sí cuenta; seleccionar no añade nada
+    lc.delete()  # vuelve a la pila inicial
+    d._layers_panel.row_widget(lc.stack.base_id).activate()
+    d.update()
+    assert env.remove.has_layer_changes is False
+
+
+def test_new_duplicate_rename_move_and_delete_work_from_the_window(env):
+    d, s = env.dialog, env.remove.layers.stack
+    p = d._layers_panel
+    p.new_button.invoke()
+    p.duplicate_button.invoke()
+    d.update()
+    assert len(s) == 3 and len(p.row_ids) == 3
+    row = p.row_widget(s.active_id)
+    row.start_rename()
+    row.rename_entry.delete(0, "end")
+    row.rename_entry.insert(0, "Retrato")
+    row.commit_rename()
+    p.down_button.invoke()
+    d.update()
+    assert any(l.name == "Retrato" for l in s.layers)
+    p.delete_button.invoke()
+    d.update()
+    assert len(s) == 2 and len(p.row_ids) == 2
+
+
+def test_ok_cancel_and_x_keep_their_5a_behaviour_with_the_panel(env, monkeypatch):
+    d = env.dialog
+    start_run(env)
+    env.op.gate.set()
+    pump(env, lambda: env.remove.state is RemoveState.COMPLETED)
+    d.update()
+    d._layers_panel.new_button.invoke()
+    asked = []
+    monkeypatch.setattr(dialog_module, "ask_discard_changes", lambda parent: asked.append(1) or False)
+    d._on_close_request()  # «Seguir editando»
+    assert asked == [1] and d._alive
+    d._ok_button.invoke()
+    d.update()
+    assert env.remove.state is RemoveState.CLOSED and not d._alive
+
+
+def test_layer_changes_without_result_ask_on_x_and_selection_does_not(env, monkeypatch):
+    d = env.dialog
+    never_ask(monkeypatch)
+    d._layers_panel.row_widget(env.remove.layers.stack.base_id).activate()
+    d._on_close_request()  # solo selección: cierra sin preguntar
+    d.update()
+    assert env.remove.state is RemoveState.CLOSED
+
+
+def test_layout_survives_resizing_and_the_minimum_size(env):
+    d = env.dialog
+    for geometry in ("1200x900", "680x560", "980x760"):
+        d.geometry(geometry)
+        d.update()
+        panel, viewer = d._layers_panel, d._viewer
+        assert panel.winfo_width() > 200 and viewer.winfo_width() > 300
+        assert panel.winfo_rootx() >= viewer.winfo_rootx() + viewer.winfo_width() - 2
+        bottom = d._message.master
+        assert bottom.winfo_width() >= viewer.winfo_width() + panel.winfo_width()
+        assert bottom.winfo_rooty() >= panel.winfo_rooty() + panel.winfo_height() - 2

@@ -14,6 +14,10 @@ No conoce:
       llama al controlador. Tampoco rembg ni el motor.
 
 Notas:
+    - Distribución (etapa 5b): columna 0 = visor (con peso), columna 1 = ``LayersPanel`` (240 px fijos);
+      el contenedor inferior ocupa las dos (``columnspan=2``). Con la ventana en su mínimo (680 px) al visor
+      le quedan ~400 px útiles. El panel se bloquea/desbloquea solo (``LayersController.set_enabled`` lo
+      llama ``RemoveController._set``); la ventana no duplica esa lógica. Las capas se liberan al cerrar.
     - El visor es independiente del principal: otra instancia de la MISMA
       clase, con su zoom, encuadre y repintado propios. No se duplica nada.
     - Relación con Lumine: Remove es ventana HIJA (``transient`` de la principal): Windows la
@@ -77,6 +81,7 @@ from app.controllers.design_controller import StatusLevel
 from app.interaction import Action
 from gui.components.buttons import PrimaryButton, SecondaryButton
 from gui.panels.image_panel import ImagePanel
+from gui.panels.layers_panel import LayersPanel
 from gui.panels.status_panel import STATUS_COLORS
 from tools.remove.controller import RemoveController, RemoveState
 from tools.remove.window_policy import (
@@ -157,11 +162,18 @@ class RemoveDialog(ctk.CTkToplevel):
 
         # Visor propio, independiente del principal.
         self._viewer = ImagePanel(self, fit_min_zoom=True, transparency_checkerboard=True)
-        self._viewer.grid(row=0, column=0, padx=16, pady=(16, 8), sticky="nsew")
+        self._viewer.grid(row=0, column=0, padx=(16, 8), pady=(16, 8), sticky="nsew")
+
+        # Panel de capas (etapa 5b): columna propia a la derecha, ancho fijo, sin segundo visor. Es del
+        # ``LayersController`` de la sesión (se conecta solo): el diálogo no decide nada de las capas.
+        self._layers_panel: LayersPanel | None = None
+        if controller.layers is not None:
+            self._layers_panel = LayersPanel(self, controller.layers)
+            self._layers_panel.grid(row=0, column=1, padx=(0, 16), pady=(16, 8), sticky="ns")
 
         # Contenedor inferior: mensaje y barra a la izquierda, botones a la derecha.
         bottom = ctk.CTkFrame(self, corner_radius=12)
-        bottom.grid(row=1, column=0, padx=16, pady=(8, 16), sticky="ew")
+        bottom.grid(row=1, column=0, columnspan=2, padx=16, pady=(8, 16), sticky="ew")
         bottom.columnconfigure(0, weight=1)
 
         self._message = ctk.CTkLabel(

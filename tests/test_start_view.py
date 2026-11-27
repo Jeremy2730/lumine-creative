@@ -501,23 +501,71 @@ def test_home_button_appears_in_the_editor_with_its_tooltip(ui):
     assert nav.home_button.cget("state") == "normal"
 
 
-def test_home_shows_start_view_and_keeps_the_document_untouched(ui):
-    open_doc(ui)
-    sharpen(ui)
-    snapshot, document, viewport = ui.win._snapshot, ui.files.document, ui.win._image_panel.viewport
-    zoom = viewport.zoom
-    saved_before = ui.files.has_unsaved_changes()
+def settle_viewer(ui, ms=250):
+    """Deja pasar el repintado diferido del visor (``_RESIZE_QUIET_MS``) tras un cambio de distribución."""
+    deadline = time.time() + ms / 1000
+    while time.time() < deadline or ui.win._image_panel._resize_job is not None:
+        ui.win.update()
+        time.sleep(0.01)
+        if time.time() > deadline + 2:
+            break
+
+
+def go_home(ui):
     dialogs = []
     ui.win.ask_unsaved_changes = lambda name: dialogs.append(name) or "cancel"  # no debe llamarse
     ui.win._nav_bar.home_button.invoke()
     ui.win.update()
+    settle_viewer(ui)
+    return dialogs
+
+
+def test_home_shows_start_view_and_keeps_the_document_untouched(ui):
+    """Con el inicio delante, ``_sync_layout`` retira el encabezado y el visor (oculto detrás) recibe un
+    área mayor: en modo AJUSTAR el modelo recalcula el zoom a los ~80 ms (``_RESIZE_QUIET_MS``); es el
+    ajuste normal y no un cambio del documento. Lo que debe conservarse es el documento, el snapshot,
+    la instancia del visor y el modo del visor; el zoom en modo manual se comprueba en la prueba
+    siguiente y el de ajuste, al volver (``test_back_arrow_restores_the_fit_zoom``)."""
+    open_doc(ui)
+    sharpen(ui)
+    snapshot, document, viewport = ui.win._snapshot, ui.files.document, ui.win._image_panel.viewport
+    fit_mode = viewport.fit_mode
+    saved_before = ui.files.has_unsaved_changes()
+    dialogs = go_home(ui)
     assert front(ui) is ui.win._start_view
     assert ui.win._snapshot is snapshot and ui.files.document is document  # mismo documento, sin recargar
-    assert ui.win._image_panel.viewport is viewport and viewport.zoom == zoom
+    assert ui.win._image_panel.viewport is viewport and viewport.fit_mode == fit_mode
     assert ui.files.has_unsaved_changes() is saved_before is True
     assert dialogs == [] and ui.answers.open is None
     assert not shown(ui.win._nav_bar.home_button) and shown(ui.win._nav_bar.back_button)
     assert not shown(ui.win._header)  # con el inicio delante se conserva el diseño de v15
+
+
+def test_home_keeps_a_manual_zoom_exactly(ui):
+    open_doc(ui)
+    viewport = ui.win._image_panel.viewport
+    viewport.set_zoom(2.0)
+    ui.win._image_panel.redraw()
+    ui.win.update()
+    assert not viewport.fit_mode
+    zoom = viewport.zoom
+    go_home(ui)
+    assert front(ui) is ui.win._start_view
+    assert ui.win._image_panel.viewport is viewport and not viewport.fit_mode
+    assert viewport.zoom == zoom  # en zoom manual el cambio de área no toca el zoom
+
+
+def test_back_arrow_restores_the_fit_zoom(ui):
+    open_doc(ui)
+    viewport = ui.win._image_panel.viewport
+    assert viewport.fit_mode
+    zoom = viewport.zoom
+    go_home(ui)
+    ui.win._nav_bar.back_button.invoke()
+    ui.win.update()
+    settle_viewer(ui)
+    assert front(ui) is ui.win._image_panel and ui.win._image_panel.viewport is viewport
+    assert viewport.fit_mode and viewport.zoom == pytest.approx(zoom)  # mismo área, mismo ajuste
 
 
 def test_back_arrow_returns_to_the_same_document_and_state(ui):
