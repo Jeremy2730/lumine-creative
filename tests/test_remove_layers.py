@@ -198,7 +198,9 @@ def test_an_empty_transparent_layer_does_not_change_can_ok_even_though_the_compo
     assert env.remove.can_ok is True  # con identidad de objetos esto se rompería
 
 
-def test_result_hidden_original_shown_and_an_empty_layer_leaves_nothing_to_apply(env):
+def test_result_hidden_original_shown_with_an_empty_layer_can_be_confirmed(env):
+    """Cambio de regla (v24): OK confirma lo que se ve. Antes exigía el resultado de RMBG visible y esta
+    combinación deshabilitaba OK; ahora hay capas visibles que componer."""
     opened(env)
     run_to_completion(env)
     lc, s = env.remove.layers, stack(env)
@@ -208,7 +210,7 @@ def test_result_hidden_original_shown_and_an_empty_layer_leaves_nothing_to_apply
     lc.toggle_visible(s.base_id)
     composite = lc.composite()
     assert composite is not s.get(s.base_id).image  # la identidad NO sirve como prueba…
-    assert env.remove.can_ok is False  # …y can_ok no depende de ella
+    assert env.remove.can_ok is True  # …hay capas visibles: se confirma lo que se ve
 
 
 def test_both_hidden_means_nothing_to_apply_and_ok_cannot_blank_the_document(env):
@@ -572,3 +574,157 @@ def test_failed_ok_with_only_the_result_visible_still_restores_original_hidden_b
     assert env.remove._base_auto_hidden == stack(env).base_id
     _fail_ok(env, monkeypatch)
     assert visible(env) == [True]
+
+
+# ---------------------------------------------------------------- OK confirma la composición visible (v24)
+class ColorRemover(GatedRemover):
+    """RMBG de pruebas con un resultado DISTINTO del original y con transparencia real: mitad izquierda
+    transparente, mitad derecha azul semitransparente. Así el orden y el alfa se distinguen en los píxeles."""
+
+    def apply_with_progress(self, image, reporter):
+        super().apply_with_progress(image, reporter)
+        out = Image.new("RGBA", image.size, (0, 0, 255, 120))
+        out.paste((0, 0, 0, 0), (0, 0, image.size[0] // 2, image.size[1]))
+        return out
+
+
+def visible_env(tmp_path):
+    e = make_env(tmp_path, RgbaIO())  # original opaco (10, 20, 30, 255), 6x4
+    e.op = ColorRemover()
+    opened(e)
+    run_to_completion(e)
+    return e
+
+
+def layer_ids(e):
+    s = stack(e)
+    return s.base_id, next(layer.id for layer in s.layers if layer.name == RESULT_LAYER_NAME)
+
+
+def document_pixels(e):
+    return e.service.snapshot().image.convert("RGBA").tobytes()
+
+
+def layer_bytes(e):
+    return {layer.id: layer.image.tobytes() for layer in stack(e).layers}
+
+
+def test_confirm_with_only_original_visible_delivers_the_original(tmp_path):
+    e = visible_env(tmp_path)
+    lc = e.remove.layers
+    base, result = layer_ids(e)
+    lc.toggle_visible(base)
+    lc.toggle_visible(result)
+    assert visible(e) == [True, False] and e.remove.can_ok is True
+    original = stack(e).get(base).image.tobytes()
+    assert e.remove.ok() is True
+    assert document_pixels(e) == original  # exactamente lo que se veía: el original
+    assert e.remove.state is RemoveState.CLOSED and lumine_free(e)
+
+
+def test_confirm_with_only_the_result_visible_delivers_the_result_with_its_transparency(tmp_path):
+    e = visible_env(tmp_path)
+    result_pixels = e.remove.result.image.tobytes()
+    assert visible(e) == [False, True]
+    assert e.remove.ok() is True
+    out = e.service.snapshot().image
+    assert out.tobytes() == result_pixels  # alfa conservado: mitad transparente, mitad azul semitransparente
+    assert out.getpixel((0, 0))[3] == 0 and out.getpixel((5, 0)) == (0, 0, 255, 120)
+
+
+def test_confirm_with_both_visible_delivers_their_composition_in_stack_order(tmp_path):
+    e = visible_env(tmp_path)
+    lc = e.remove.layers
+    base, result = layer_ids(e)
+    lc.toggle_visible(base)
+    original, res = stack(e).get(base).image, e.remove.result.image
+    expected = Image.alpha_composite(original, res).tobytes()  # resultado encima de Original
+    assert expected != original.tobytes() and expected != res.tobytes()
+    assert e.remove.ok() is True
+    out = e.service.snapshot().image
+    assert out.tobytes() == expected
+    assert out.getpixel((0, 0)) == (10, 20, 30, 255)  # lado transparente: se ve el original
+    assert out.getpixel((5, 0))[3] == 255 and out.getpixel((5, 0))[:3] != (10, 20, 30)  # azul semitransparente encima
+
+
+def test_confirm_respects_a_reordered_stack(tmp_path):
+    e = visible_env(tmp_path)
+    lc, s = e.remove.layers, stack(e)
+    base, result = layer_ids(e)
+    lc.toggle_visible(base)
+    lc.select(base)
+    assert lc.move_up()  # Original pasa ENCIMA del resultado (opaco: lo tapa)
+    assert [layer.name for layer in s.layers] == [RESULT_LAYER_NAME, "Original"]
+    original = s.get(base).image.tobytes()
+    assert e.remove.ok() is True
+    assert document_pixels(e) == original  # el orden cambia lo confirmado
+
+
+def test_nothing_visible_cannot_be_confirmed_and_ok_is_disabled_in_the_window(tmp_path):
+    e = visible_env(tmp_path)
+    lc = e.remove.layers
+    base, result = layer_ids(e)
+    changes = e.view.state_changes
+    lc.toggle_visible(result)
+    assert visible(e) == [False, False] and e.remove.can_ok is False
+    assert e.view.state_changes == changes + 1  # la ventana deshabilita OK
+    assert e.remove.ok() is False and document_untouched(e) and e.remove.state is RemoveState.COMPLETED
+    lc.toggle_visible(base)  # vuelve a haber algo visible
+    assert e.remove.can_ok is True and e.view.state_changes == changes + 2
+
+
+def test_hiding_and_showing_layers_changes_what_is_confirmed(tmp_path):
+    e = visible_env(tmp_path)
+    lc, s = e.remove.layers, stack(e)
+    base, result = layer_ids(e)
+    original, res = s.get(base).image, e.remove.result.image
+    lc.toggle_visible(base)  # ambas
+    lc.toggle_visible(result)  # solo Original
+    lc.toggle_visible(result)  # ambas otra vez
+    lc.toggle_visible(base)  # solo resultado
+    assert visible(e) == [False, True]
+    lc.toggle_visible(base)  # ambas: lo último que se ve
+    shown = e.view.images[-1][0].tobytes()
+    assert e.remove.ok() is True
+    assert document_pixels(e) == shown == Image.alpha_composite(original, res).tobytes()
+
+
+def test_confirm_never_alters_the_layer_pixels_nor_the_document_original(tmp_path):
+    e = visible_env(tmp_path)
+    lc = e.remove.layers
+    base, result = layer_ids(e)
+    lc.toggle_visible(base)
+    before = layer_bytes(e)
+    originals = {layer.id: layer.image for layer in stack(e).layers}
+    document_before = e.doc.image.tobytes()
+    for _ in range(3):
+        lc.composite()
+        lc.toggle_visible(base)
+        lc.toggle_visible(base)
+    assert layer_bytes(e) == before  # componer y alternar no toca los píxeles
+    assert e.remove.ok() is True
+    assert {i: im.tobytes() for i, im in originals.items()} == before  # ni confirmar
+    assert e.doc.image.tobytes() == document_before  # el objeto del documento anterior sigue igual
+
+
+def test_cancel_still_discards_with_a_visible_original_and_changes_nothing(tmp_path):
+    e = visible_env(tmp_path)
+    lc = e.remove.layers
+    base, result = layer_ids(e)
+    lc.toggle_visible(base)
+    lc.toggle_visible(result)
+    e.remove.cancel()
+    assert e.remove.state is RemoveState.CLOSED and lumine_free(e)
+    assert document_untouched(e) and e.main.snapshots == []
+
+
+def test_confirm_after_the_result_layer_is_deleted_delivers_what_is_left(tmp_path):
+    e = visible_env(tmp_path)
+    lc, s = e.remove.layers, stack(e)
+    base, result = layer_ids(e)
+    lc.select(result)
+    lc.delete()
+    lc.toggle_visible(base)
+    original = s.get(base).image.tobytes()
+    assert e.remove.can_ok is True and e.remove.ok() is True
+    assert document_pixels(e) == original

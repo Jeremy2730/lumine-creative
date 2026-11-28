@@ -21,10 +21,10 @@ Estado: etapas 1-4 (componentes aislados), **etapa 5a** (integración en `Remove
   `RemoveView.show_image(..., keep_view=True)`: la composición va al visor que Remove ya tiene.
 - Resultado de RMBG: capa «Sin fondo» sobre «Original» (que se oculta), activa. El panel se bloquea
   mientras RMBG trabaja. Con la pila llena `run()` se rechaza con un aviso (RMBG no se llama).
-- `can_ok`: COMPLETED + resultado + **alguna capa visible con los píxeles del resultado** («Sin fondo» o un
-  duplicado). Criterio estructural; NO se usa la identidad del objeto compuesto (una capa vacía visible
-  hace que el compositor genere un objeto nuevo sin cambiar lo que se ve). Límite: una capa opaca visible
-  que tape el resultado no deshabilita OK (se confirma lo que se ve).
+- `can_ok` (v24): COMPLETED + resultado de RMBG + **alguna capa visible** (opacidad > 0). OK confirma la
+  composición que se ve, no exclusivamente el resultado de RMBG: solo Original visible → el original; solo
+  «Sin fondo» → el resultado; ambas → su composición; todas ocultas → OK deshabilitado. Criterio estructural; NO
+  se usa la identidad del objeto compuesto. Límite: una capa visible totalmente transparente cuenta como visible.
 - OK confirma la composición con el `commit_preview` existente (mismo `base_revision` y operación).
 - `has_layer_changes`: la pila difiere de la inicial (`LayerStack.signature()`: crear, duplicar, eliminar,
   renombrar, visibilidad, orden; NO la capa activa). Independiente de `has_pending_changes` y de

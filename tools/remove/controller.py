@@ -53,13 +53,14 @@ Notas:
       que Remove ya tiene). El resultado de RMBG entra como capa «Sin fondo» encima de
       «Original», que se oculta; la nueva queda activa. La pila vive solo mientras dura la
       sesión (sin persistencia) y se libera al cerrar.
-    - ``can_ok`` (OK): COMPLETED con resultado Y al menos una capa VISIBLE cuyos píxeles son los del
-      resultado de RMBG (la capa «Sin fondo» o un duplicado suyo: comparten la imagen). Se mira la
-      estructura de la pila, NO la identidad de la imagen compuesta (el compositor puede devolver
-      un objeto nuevo aunque lo visible no cambie, p. ej. con una capa vacía encima). Si el
-      resultado se oculta o se elimina no hay nada que aplicar y OK se deshabilita.
-      Límite conocido: si alguna capa opaca visible tapa por completo al resultado, OK sigue
-      activo y confirma lo que se ve (la condición es estructural, no compara píxeles).
+    - ``can_ok`` (OK): COMPLETED con resultado Y al menos una capa VISIBLE (con opacidad > 0) en la
+      pila. OK confirma lo que se ve, no el resultado de RMBG: con «Original» visible y «Sin fondo»
+      oculta se confirma el original; con ambas, su composición; con todas ocultas no hay nada que
+      confirmar y OK se deshabilita. El resultado de RMBG solo aporta la sesión (``base_revision`` y
+      operación para ``commit_preview``), no el bitmap. Se mira la estructura de la pila, NO la
+      identidad de la imagen compuesta (el compositor puede devolver un objeto nuevo aunque lo visible
+      no cambie). Límite conocido: una capa visible pero totalmente transparente (p. ej. una capa
+      nueva vacía como única visible) cuenta como contenido: la condición es estructural, no compara píxeles.
     - OK confirma la COMPOSICIÓN actual con el mismo ``commit_preview`` (mismo ``base_revision`` y
       operación aplicada que el resultado de RMBG).
     - ``has_layer_changes``: indicador independiente de ``has_pending_changes`` (que sigue siendo
@@ -166,12 +167,13 @@ class RemoveController:
 
     @property
     def can_ok(self) -> bool:
-        """OK solo con un resultado terminado, sin tarea en curso, y con el resultado VISIBLE en la pila."""
+        """OK solo con una sesión terminada (resultado de RMBG), sin tarea en curso, y con alguna capa VISIBLE:
+        se confirma la composición visible, no exclusivamente el resultado de RMBG."""
         return (
             self._opened
             and self._state is RemoveState.COMPLETED
             and self._result is not None
-            and self._result_is_visible()
+            and self._has_visible_layer()
         )
 
     @property
@@ -273,7 +275,8 @@ class RemoveController:
         result = self._result
         assert result is not None and self._layers is not None
         try:
-            # Se confirma lo que se ve: la composición (con solo «Sin fondo» visible es el propio resultado).
+            # Se confirma lo que se ve: la composición de las capas visibles (con solo «Sin fondo» visible
+            # es el propio resultado; con solo «Original» visible, el original).
             final = replace(result, image=self._layers.composite())
             snapshot = self._design.commit_preview(final, TOOL_NAME)
         except Exception as exc:  # noqa: BLE001 - se registra y se informa; el documento queda intacto
@@ -414,15 +417,12 @@ class RemoveController:
         if self._view is not None:
             self._view.show_image(image, keep_view=True)
 
-    def _result_is_visible(self) -> bool:
-        """Hay una capa visible con los píxeles del resultado de RMBG (la «Sin fondo» o un duplicado).
-
-        Se compara la imagen GUARDADA en las capas (los duplicados la comparten y nunca se modifica
-        en el sitio), no la composición: ver las notas del módulo."""
-        layers, wanted = self._layers, self._result_image
-        if layers is None or wanted is None:
+    def _has_visible_layer(self) -> bool:
+        """Hay al menos una capa visible (y con opacidad) que componer: algo que confirmar."""
+        layers = self._layers
+        if layers is None:
             return False
-        return any(layer.visible and layer.image is wanted for layer in layers.stack.layers)
+        return any(layer.visible and layer.opacity > 0 for layer in layers.stack.layers)
 
     def _on_layer_event(self, _event) -> None:
         """Un cambio en la pila: OK se habilita o deshabilita al instante (solo si cambió de verdad)."""
