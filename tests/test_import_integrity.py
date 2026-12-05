@@ -106,6 +106,15 @@ def test_production_files_contain_no_test_code():
     assert offenders == []
 
 
-def test_the_remove_window_class_exists_where_the_main_window_imports_it():
-    dialog = _module_path("tools.remove.dialog")
-    assert dialog is not None and "RemoveDialog" in _defined_names(dialog)
+def test_the_remove_view_pieces_exist_where_they_are_imported_and_the_old_window_is_gone():
+    expected = {
+        "tools.remove.workspace": {"RemoveWorkspace"},
+        "tools.remove.progress_curves": {"wait_value", "finish_value"},
+        "gui.components.discard_dialog": {"ask_discard_changes", "DiscardChangesDialog"},
+        "gui.components.alerts": {"play_warning_sound"},
+    }
+    for module, names in expected.items():
+        path = _module_path(module)
+        assert path is not None and names <= _defined_names(path), module
+    for gone in ("tools.remove.dialog", "tools.remove.window_policy"):
+        assert _module_path(gone) is None, f"{gone} pertenece a la ventana flotante retirada"

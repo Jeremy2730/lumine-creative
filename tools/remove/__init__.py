@@ -5,9 +5,9 @@ Responsabilidad:
       "Quitar fondo"): su controlador de sesión y los estados.
 
 No conoce:
-    - GUI: el diálogo (dialog.py) NO se reexporta aquí, para que importar este
-      paquete nunca requiera CustomTkinter. Quien necesite el diálogo lo importa
-      explícitamente desde tools.remove.dialog (igual que "Tamaño y resolución").
+    - GUI: la vista (``RemoveWorkspace``, en workspace.py) NO se reexporta aquí, para que importar este
+      paquete nunca requiera CustomTkinter. Quien la necesite (``MainWindow``) la importa explícitamente
+      desde tools.remove.workspace. Arquitectura: ``MainWindow → RemoveWorkspace → RemoveController``.
 
 Notas:
     - El algoritmo (``BackgroundRemover``) sigue en tools/background_remover.py.

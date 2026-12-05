@@ -1,7 +1,7 @@
 """Etapa 5a: capas dentro de ``RemoveController`` (sin Tk, hilos reales y una «IA» controlable).
 
-Reutiliza el entorno de ``test_remove_controller.py``. La ventana (``RemoveDialog``) todavía no
-muestra las capas: aquí solo se prueba el controlador con una vista falsa.
+Reutiliza el entorno de ``test_remove_controller.py``. La vista (``RemoveWorkspace``) tiene sus propias pruebas
+(``test_remove_workspace.py``): aquí solo se prueba el controlador con una vista falsa.
 """
 import gc
 import weakref

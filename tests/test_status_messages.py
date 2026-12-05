@@ -96,8 +96,8 @@ def test_only_warnings_and_errors_are_visible():
 
 
 def test_the_remove_window_follows_the_same_criterion():
-    """Referencia (sin modificar Remove): su vista solo deja pasar WARNING y ERROR."""
-    source = (Path(__file__).resolve().parent.parent / "tools" / "remove" / "dialog.py").read_text(encoding="utf-8")
+    """Referencia: su vista (``RemoveWorkspace``) solo deja pasar WARNING y ERROR."""
+    source = (Path(__file__).resolve().parent.parent / "tools" / "remove" / "workspace.py").read_text(encoding="utf-8")
     assert "level not in (StatusLevel.ERROR, StatusLevel.WARNING)" in source
 
 

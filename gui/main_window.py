@@ -22,10 +22,16 @@ Notas:
       pero sigue creado y alimentado con ``set_operations``: el historial
       de operaciones y su funcionamiento interno no cambian, y volver a
       mostrarlo es una sola llamada a ``grid()``.
-    - "Quitar fondo" ya no procesa: abre el espacio de trabajo de Remove (su
-      ventana y su visor propios; ver tools/remove). Mientras está abierto,
-      ``InteractionState`` bloquea esta ventana y la X (``_on_close``) no la
-      cierra: Remove termina con OK o Cancelar.
+    - "Quitar fondo" ya no procesa: abre el espacio de trabajo de Remove (``RemoveWorkspace``: un marco
+      con su visor propio, colocado en la MISMA celda central; ver tools/remove). Remove ya no es una
+      ventana: minimizar, maximizar y restaurar los hace Lumine para toda la aplicación. Mientras está
+      abierto, ``InteractionState`` bloquea esta ventana y se oculta el encabezado, la navegación 🏠/← y
+      la barra de estado (``_sync_layout``). «Hay un workspace activo» se LEE de
+      ``interaction.workspace is not None`` (no hay una bandera paralela). La X de Lumine y «Salir»
+      (``_on_close``) no cierran Lumine: piden cerrar Remove (``RemoveController.request_close``: sin
+      cambios pendientes cierra como Cancelar; con cambios pregunta; con RMBG trabajando solo suena el
+      aviso). Ctrl+O/S/Mayús+S con Remove abierto solo emiten el aviso sonoro del workspace. Al salir
+      (``InteractionState`` avisa) se destruye el marco, se sueltan las referencias y se restaura la vista.
     - Cada ``show_snapshot`` indica al visor si la imagen continúa el mismo
       documento (``_continues_document``: mismo origen y una operación más
       que antes) para conservar zoom y encuadre, o si es una imagen nueva
@@ -45,6 +51,8 @@ Notas:
 """
 from __future__ import annotations
 
+import tkinter as tk
+
 import customtkinter as ctk
 
 from app.controllers.design_controller import DesignController, StatusLevel, user_visible_status
@@ -56,6 +64,7 @@ from app.services.file_service import SaveSuggestion
 from config.settings import Settings
 from core.models import ImageSnapshot
 from core.progress import ProgressEvent
+from gui.components.discard_dialog import ask_discard_changes
 from gui.components.dialogs import (
     ask_exit_while_processing,
     ask_flatten_to_jpg,
@@ -70,7 +79,7 @@ from gui.panels.start_view import StartView
 from gui.panels.status_panel import StatusPanel
 from gui.panels.tools_panel import ToolsPanel
 from tools.remove import RemoveController, RemoveState
-from tools.remove.dialog import RemoveDialog
+from tools.remove.workspace import RemoveWorkspace
 from tools.size_resolution import SizeResolutionController
 from tools.size_resolution.dialog import SizeResolutionDialog
 
@@ -111,7 +120,8 @@ class MainWindow(ctk.CTk):
         self._closed = False
         self._size_resolution = SizeResolutionController(controller)
         self._remove: RemoveController | None = None  # sesión de Remove abierta (si la hay)
-        self._remove_dialog: RemoveDialog | None = None
+        self._remove_view: RemoveWorkspace | None = None  # marco de Remove (uno por sesión)
+        self._remove_close_pending = False  # hay una petición de cierre de Remove en curso (confirmación abierta)
         self._settings = settings
         self._snapshot: ImageSnapshot | None = None
         self._navigation = ViewNavigation()  # vista pedida (inicio/editor); el documento es ``_snapshot``
@@ -150,7 +160,7 @@ class MainWindow(ctk.CTk):
         self._build_menu()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        controller.interaction.subscribe(lambda _state: self._refresh_controls())
+        controller.interaction.subscribe(lambda _state: self._on_interaction_changed())
         self._refresh_controls()
         self._sync_center_view()
         if start_controller is not None:
@@ -182,8 +192,13 @@ class MainWindow(ctk.CTk):
             ),
         )
         if files:
+            # Los enlaces son de la ventana principal y los widgets de Remove (ahora dentro de ella) los
+            # reciben: con Remove abierto solo suena el aviso, sin texto ni acción sobre el documento.
             bind_file_shortcuts(
-                self, on_open=open_action, on_save=save_action, on_save_as=save_as_action
+                self,
+                on_open=self._unless_workspace(open_action),
+                on_save=self._unless_workspace(save_action),
+                on_save_as=self._unless_workspace(save_as_action),
             )
 
     def _build_header(self) -> None:
@@ -257,11 +272,17 @@ class MainWindow(ctk.CTk):
     # ---- eventos de la GUI ----
     def _on_close(self) -> None:
         """Cerrar con la X y "Salir" convergen aquí (respeta cambios pendientes)."""
-        if self._remove is not None and self._remove.state is not RemoveState.CLOSED:
-            # Con Remove abierto no se cierra Lumine: Remove termina con OK o Cancelar.
-            self._remove.refuse_close()
-            if self._remove_dialog is not None:
-                self._remove_dialog.lift()
+        session = self._remove
+        if session is not None and session.state is not RemoveState.CLOSED:
+            # Con Remove abierto no se cierra Lumine: la X pide cerrar Remove. La decisión (sin cambios →
+            # como Cancelar; con cambios → confirmación; RMBG trabajando → solo aviso) es del controlador.
+            if self._remove_close_pending:
+                return  # ya hay una petición en curso (la confirmación está abierta)
+            self._remove_close_pending = True
+            try:
+                session.request_close(lambda: ask_discard_changes(self))
+            finally:
+                self._remove_close_pending = False
             return
         if self._file_controller is not None:
             self._file_controller.request_exit()
@@ -270,15 +291,20 @@ class MainWindow(ctk.CTk):
 
     def _on_remove(self) -> None:
         """Abre el espacio de trabajo de Remove. NO procesa: eso lo pide el usuario en su ventana."""
+        if self._remove is not None:
+            return  # una sola sesión (y un solo marco) a la vez
         session = RemoveController(self._controller)
         if not session.open():
             return
         try:
-            dialog = RemoveDialog(self, session)
+            view = RemoveWorkspace(self, session)  # se conecta solo a la sesión
+            view.grid(row=1, column=0, sticky="nsew")  # misma celda central; él ya trae sus márgenes
+            view.tkraise()
         except Exception:
-            session.close()  # si la ventana no se pudo construir, Lumine no puede quedar bloqueado
+            session.close()  # si el marco no se pudo construir, Lumine no puede quedar bloqueado
             raise
-        self._remove, self._remove_dialog = session, dialog
+        self._remove, self._remove_view = session, view
+        self._sync_layout()
 
     def _on_size_resolution(self) -> None:
         if self._snapshot is None:
@@ -308,13 +334,22 @@ class MainWindow(ctk.CTk):
     def _has_document(self) -> bool:
         return self._snapshot is not None
 
+    @property
+    def _workspace_active(self) -> bool:
+        """Hay un espacio de trabajo de herramienta abierto: la fuente de verdad es ``InteractionState``."""
+        return self._controller.interaction.workspace is not None
+
     def show_start(self) -> None:
         """🏠: muestra la pantalla de inicio. El documento y el visor siguen vivos y sin cambios."""
+        if self._workspace_active:
+            return  # con Remove abierto no se cambia de vista
         self._navigation.show_start()
         self._sync_center_view()
 
     def show_editor(self) -> None:
         """←: vuelve al editor con el mismo documento (sin recargar nada ni reconstruir el visor)."""
+        if self._workspace_active:
+            return  # con Remove abierto no se cambia de vista
         self._navigation.show_editor()
         self._sync_center_view()
 
@@ -340,7 +375,13 @@ class MainWindow(ctk.CTk):
 
         La fuente de verdad es ``_snapshot``: ``None`` mientras no se haya abierto ninguna imagen.
         No se crea ni se destruye nada: ``tkraise`` solo cambia el orden de apilado.
+        Con un workspace abierto no se sube ni Inicio ni el visor: se queda delante el workspace.
         """
+        if self._workspace_active:
+            if self._remove_view is not None:
+                self._remove_view.tkraise()
+            self._sync_layout()
+            return
         if self._start_view is None:
             return
         if self._start_front():
@@ -357,7 +398,15 @@ class MainWindow(ctk.CTk):
         o trabajo en curso (p. ej. al abrir un archivo) la barra de estado vuelve a aparecer.
         Con el visor delante todo queda como estaba. Solo cambia la distribución (grid_remove / grid).
         """
+        if self._workspace_active:
+            # Remove tiene su propio mensaje y barra de carga: sin encabezado, navegación ni barra de estado.
+            self._header.grid_remove()
+            self._nav_bar.grid_remove()
+            self._status_panel.grid_remove()
+            return
         if self._start_view is None:
+            self._header.grid()  # restaura lo que ocultó un workspace (sin pantalla de inicio no hay más lógica)
+            self._status_panel.grid()
             return
         start_front = self._start_front()
         home = self._navigation.can_go_home(self._has_document)
@@ -382,6 +431,40 @@ class MainWindow(ctk.CTk):
             self._start_view.grid_configure(pady=(top, bottom))
         else:
             self._start_view.grid_configure(pady=8)
+
+    def _on_interaction_changed(self) -> None:
+        """``InteractionState`` avisa (entrar/salir de un workspace, procesar...)."""
+        self._refresh_controls()
+        if self._remove_view is not None and not self._workspace_active:
+            self._release_remove()  # el workspace terminó (OK, Cancelar o cierre)
+        self._sync_layout()
+
+    def _release_remove(self) -> None:
+        """Fin de la sesión de Remove: destruye el marco, suelta las referencias, restaura la vista y el foco."""
+        view, self._remove_view = self._remove_view, None
+        self._remove = None
+        if view is not None:
+            try:
+                view.destroy()  # idempotente: el controlador ya lo cerró
+            except tk.TclError:
+                pass
+        self._sync_center_view()
+        try:
+            self.focus_set()  # D5: el foco vuelve a la ventana principal
+        except tk.TclError:
+            pass
+
+    def _unless_workspace(self, action):
+        """Atajo de archivo: con Remove abierto solo el aviso sonoro del workspace (sin texto ni acción)."""
+
+        def run() -> None:
+            if self._workspace_active:
+                if self._remove_view is not None:
+                    self._remove_view.alert()
+                return
+            action()
+
+        return run
 
     def _refresh_controls(self) -> None:
         """Lleva a la GUI lo que dice ``InteractionState``: menú y navegación del visor."""

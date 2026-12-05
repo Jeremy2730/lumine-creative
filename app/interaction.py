@@ -24,7 +24,9 @@ Notas:
       y no se lanzan otras herramientas, pero el visor sigue navegable.
       "Tamaño y resolución" lo conserva EXPLÍCITAMENTE; su diálogo, además,
       es modal (``grab_set``) mientras está abierto, algo propio del diálogo
-      y ajeno a esta política.
+      y ajeno a esta política. (Remove ya no es una ventana: es un espacio de
+      trabajo integrado en la ventana principal; su exclusión la da
+      ``enter_workspace``/``leave_workspace``, no un ``grab``.)
     - ``FULL_LOCK`` (Remove): bloquea también zoom y paneo. Hoy Remove no
       tiene controles propios que mantener activos; cuando exista cancelación
       (fase de progreso y cancelación) será la primera acción que ``FULL_LOCK``

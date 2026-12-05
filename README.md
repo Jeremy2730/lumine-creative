@@ -224,7 +224,7 @@ LumineCreative/
 │   ├── background_remover.py   # algoritmo de quitar fondo (rembg, modelo u2net)
 │   ├── comic_effect.py         # Semitono
 │   ├── image_sharpener.py      # Nitidez
-│   ├── remove/                 # espacio de trabajo de Remove: controller (sin Tk), dialog, window_policy
+│   ├── remove/                 # espacio de trabajo de Remove: controller (sin Tk), workspace (vista integrada), progress_curves
 │   └── size_resolution/        # core, controller y dialog propios (ver su README)
 ├── gui/
 │   ├── main_window.py          # ventana: paneles, menú, atajos, título, cierre, apertura de Remove
@@ -252,8 +252,8 @@ GUI ─► RemoveController (Remove) ─► DesignController.run_task ─► el 
 - **Vista previa y confirmar.** El motor produce vistas previas con un número de versión; una vista previa desfasada se rechaza (`StalePreviewError`) y confirmar es atómico.
 - **Documento vs imagen.** `DocumentState` solo guarda metadatos del archivo; la imagen de trabajo vive solo en el motor.
 - **Diálogos.** `FileController` decide cuándo preguntar; la ventana solo muestra el diálogo (`FileView`). El hilo de trabajo nunca toca la GUI.
-- **Remove sin Tk en su lógica.** `RemoveController` (estados READY / PROCESSING / COMPLETED / ERROR / CLOSED) no conoce Tk; `RemoveDialog` es su vista.
-- **Callbacks nativos.** Ningún callback nativo (ctypes/WNDPROC) debe llamar a Tk/Tcl; por eso Remove solo ajusta el estilo de su ventana (`window_policy.py`).
+- **Remove sin Tk en su lógica.** `RemoveController` (estados READY / PROCESSING / COMPLETED / ERROR / CLOSED) no conoce Tk; `RemoveWorkspace` es su vista y vive DENTRO de la ventana principal (`MainWindow → RemoveWorkspace → RemoveController`), no es una ventana aparte.
+- **Callbacks nativos.** Ningún callback nativo (ctypes/WNDPROC) debe llamar a Tk/Tcl; por eso Remove ya no toca ninguna ventana del sistema: minimizar, maximizar y restaurar los hace la ventana principal.
 - **Sondeo resistente.** La ventana procesa los resultados de los hilos cada 50 ms y sigue haciéndolo aunque un callback lance una excepción.
 - **Errores.** Las herramientas lanzan excepciones de `core/exceptions.py`; el controlador muestra un mensaje amigable y registra el detalle en `logs/herramienta_diseno.log`.
 

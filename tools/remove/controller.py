@@ -12,7 +12,7 @@ Responsabilidad:
       widgets destruidos.
 
 No conoce:
-    - tkinter ni CustomTkinter (la ventana es ``RemoveView``; ver dialog.py), ni
+    - tkinter ni CustomTkinter (la vista es ``RemoveView``; ver workspace.py), ni
       rembg (usa el pipeline existente a través de ``DesignController``).
 
 Notas:
@@ -20,10 +20,10 @@ Notas:
       mostrarla. El resultado de RMBG se calcula con ``preview`` (sin confirmar) y
       vive aquí como ``PreviewResult`` hasta que se pulsa OK o se descarta.
     - Botones: «Quitar fondo» (``run``), «Cancelar» (``cancel``) y «OK» (``ok``).
-      No hay «Salir». La X de la ventana de Remove la gobierna ``request_close``: sin
-      cambios pendientes equivale a Cancelar; con un resultado sin confirmar pide
-      antes una confirmación (``has_pending_changes``). ``refuse_close`` atiende solo
-      el intento de cerrar LUMINE (su ventana principal) mientras Remove está abierto.
+      No hay «Salir». La X de la ventana principal de Lumine (y «Salir» del menú, ``MainWindow._on_close``)
+      la gobierna ``request_close`` mientras Remove está abierto, y NO cierra Lumine: sin cambios
+      pendientes equivale a Cancelar; con un resultado sin confirmar pide antes una confirmación
+      (``has_pending_changes``).
     - Con RMBG trabajando, Cancelar y la X NO hacen nada salvo ``RemoveView.alert()`` (el
       sonido de advertencia del sistema): ni cancelan, ni cierran, ni cambian el estado, ni
       escriben ningún mensaje. La inferencia de ONNX no se puede interrumpir y la sesión
@@ -101,7 +101,7 @@ class RemoveState(str, Enum):
 
 
 class RemoveView(Protocol):
-    """Lo que la sesión necesita de su ventana (el diálogo real o un doble de pruebas)."""
+    """Lo que la sesión necesita de su vista (``RemoveWorkspace`` o un doble de pruebas)."""
 
     def show_image(self, image: Image.Image, *, keep_view: bool) -> None: ...
 
@@ -122,7 +122,6 @@ class RemoveView(Protocol):
 _MSG_READY = "Remove listo. Pulsa «Quitar fondo» para procesar la imagen."
 _MSG_DONE = "Procesamiento completado. Pulsa OK para aplicar el resultado o Cancelar para descartarlo."
 _MSG_ERROR = "Error durante el procesamiento. Puedes volver a intentarlo o pulsar Cancelar."
-_MSG_CLOSE_REFUSED = "Usa «Cancelar» para descartar o «OK» para aplicar el resultado."
 _MSG_COMMIT_ERROR = "No se pudo aplicar el resultado."
 _MSG_LAYERS_UNAVAILABLE = "No se pudo preparar la imagen para Remove."
 _MSG_LAYERS_FULL = "Elimina una capa para poder quitar el fondo (máximo de capas alcanzado)."
@@ -318,13 +317,8 @@ class RemoveController:
         self.cancel()  # el estado pudo cambiar mientras se preguntaba: cancel() lo comprueba
         return True
 
-    def refuse_close(self) -> None:
-        """Intento de cerrar LUMINE (X de la ventana principal) con Remove abierto: no se cierra."""
-        if self._state is not RemoveState.CLOSED:
-            self._status(_MSG_CLOSE_REFUSED, StatusLevel.WARNING)
-
     def close(self) -> None:
-        """Cierre incondicional (aborto por un fallo al construir la ventana). Idempotente."""
+        """Cierre incondicional (aborto por un fallo al construir la vista). Idempotente."""
         self._close()
 
     # ---- sink de la tarea (lo llama DesignController en el hilo principal) ----

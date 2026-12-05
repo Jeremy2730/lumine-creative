@@ -1,16 +1,16 @@
 # Sistema de capas para Remove — etapas 1 a 4 (sin integrar)
 
 Estado: etapas 1-4 (componentes aislados), **etapa 5a** (integración en `RemoveController`, sin Tk) y
-**etapa 5b** (panel dentro de `RemoveDialog`). La persistencia al salir/volver a entrar (etapa 6) no está implementada.
+**etapa 5b** (panel dentro de la vista de Remove; desde la migración a workspace integrado, `RemoveWorkspace`). La persistencia al salir/volver a entrar (etapa 6) no está implementada.
 
-## Etapa 5b — el panel en la ventana de Remove
+## Etapa 5b — el panel en la vista de Remove
 
-- `RemoveDialog._build`: `LayersPanel(self, controller.layers)` en la columna 1 (`grid(row=0, column=1,
+- `RemoveWorkspace._build` (antes `RemoveDialog._build`, ventana ya retirada): `LayersPanel(self, controller.layers)` en la columna 1 (`grid(row=0, column=1,
   padx=(0, 16), pady=(16, 8), sticky="ns")`, 240 px fijos); el visor sigue en la columna 0 (con peso, `padx=(16, 8)`);
   el contenedor inferior pasa a `columnspan=2`. Un solo `ImagePanel` (`_viewer`); no hay segundo visor.
 - El panel se conecta solo al `LayersController` y recibe de él bloqueo/desbloqueo (`RemoveController._set`).
-  La ventana no duplica lógica de estado ni de capas. `_MIN_SIZE` (680x560) y `_WINDOW_SIZE` no cambian:
-  en el mínimo al visor le quedan ~400 px útiles (por validar en Windows).
+  La vista no duplica lógica de estado ni de capas. Remove ya no es una ventana: vive en la celda central de
+  `MainWindow` y el tamaño mínimo lo marca Lumine (820x640).
 - Sin cambios en `controller.py`, `core/layers.py`, el compositor, `LayersController`, RMBG, maximizar/minimizar ni la X.
 
 ## Etapa 5a — qué hace `RemoveController` con las capas

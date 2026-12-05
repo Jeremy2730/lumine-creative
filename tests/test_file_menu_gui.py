@@ -33,7 +33,7 @@ from gui.panels.status_panel import StatusPanel
 from gui.panels.tools_panel import ToolsPanel
 from tests.test_remove_controller import lumine_free
 from tools.remove import RemoveController, RemoveState
-from tools.remove.dialog import RemoveDialog
+from tools.remove.workspace import RemoveWorkspace
 
 TITLE = "Lumine Creative"
 
@@ -227,9 +227,9 @@ def test_tools_menu_opens_and_runs_each_tool_with_expected_behavior(ui):
     # 1. «Quitar fondo» abre Remove, en READY y sin procesar nada.
     tools.invoke(0)
     ui.win.update()
-    remove, dialog = ui.win._remove, ui.win._remove_dialog
+    remove, dialog = ui.win._remove, ui.win._remove_view
     assert isinstance(remove, RemoveController) and remove.state is RemoveState.READY
-    assert isinstance(dialog, RemoveDialog) and dialog._alive and dialog.master is ui.win
+    assert isinstance(dialog, RemoveWorkspace) and dialog._alive and dialog.master is ui.win  # marco, no ventana
     assert not operations() and not ui.design.is_busy
 
     # 2. Mientras está abierto, las demás herramientas quedan bloqueadas (menú y acciones).

@@ -422,29 +422,12 @@ def test_cancel_only_alerts_while_processing_and_works_normally_otherwise(env):
 
 
 # ---- Cierre ----
-def test_refuse_close_warns_and_never_closes(env):
-    opened(env)
-    env.remove.refuse_close()
-    assert env.view.closed == 0 and env.remove.state is RemoveState.READY
-    assert env.view.statuses[-1][1] is StatusLevel.WARNING and "Cancelar" in env.view.statuses[-1][0]
-    env.remove.run()
-    assert env.op.started.wait(5)
-    env.remove.refuse_close()
-    assert env.view.closed == 0 and env.remove.state is RemoveState.PROCESSING
-    assert env.design.interaction.workspace == "remove_background"
-    env.op.gate.set()
-    pump(env, lambda: env.remove.state is RemoveState.COMPLETED)
-    env.remove.refuse_close()
-    assert env.view.closed == 0 and env.remove.result is not None
-
-
 def test_the_session_never_closes_with_an_active_task(env):
     opened(env)
     env.remove.run()
     assert env.op.started.wait(5)
     env.remove.cancel()
     assert env.remove.request_close(never_asked) is False
-    env.remove.refuse_close()
     assert env.view.closed == 0 and env.design.interaction.workspace == "remove_background"
     env.op.gate.set()
     pump(env, lambda: env.remove.state is RemoveState.COMPLETED)
@@ -457,7 +440,6 @@ def test_close_is_idempotent_and_ignores_late_events(env):
     env.remove.cancel()
     env.remove.cancel()
     env.remove.close()
-    env.remove.refuse_close()
     assert env.remove.run() is False and env.remove.ok() is False
     env.remove.show_progress(ProgressEvent("Inferencia", 0.4, "x"))
     env.remove.show_status("tarde", StatusLevel.INFO)
