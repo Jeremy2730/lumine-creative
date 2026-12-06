@@ -122,3 +122,33 @@ def test_default_scope_is_main(action):
     s = InteractionState()
     s.enter_workspace("remove_background")
     assert s.can(action) == s.can(action, Scope.MAIN) is False
+
+
+def test_with_a_workspace_open_only_its_own_tool_can_begin():
+    s = InteractionState()
+    s.enter_workspace("remove_background")
+    for foreign in ("sharpen", "comic_effect", "size_resolution", None):
+        assert s.begin(foreign) is False
+        assert s.state.value == "idle" and s.active_tool is None  # sin cambios
+    assert s.begin("remove_background") is True
+    assert s.active_tool == "remove_background"
+
+
+def test_a_rejected_begin_notifies_nobody():
+    s = InteractionState()
+    s.enter_workspace("remove_background")
+    calls = []
+    s.subscribe(lambda st: calls.append(st.state))
+    assert s.begin("sharpen") is False
+    assert calls == []
+
+
+def test_begin_works_as_before_without_a_workspace_and_after_leaving_it():
+    s = InteractionState()
+    assert s.begin("sharpen") is True
+    s.end()
+    s.enter_workspace("remove_background")
+    s.leave_workspace()
+    for tool in ("sharpen", None, "remove_background"):
+        assert s.begin(tool) is True
+        s.end()

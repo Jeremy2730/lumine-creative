@@ -304,6 +304,9 @@ class MainWindow(ctk.CTk):
             session.close()  # si el marco no se pudo construir, Lumine no puede quedar bloqueado
             raise
         self._remove, self._remove_view = session, view
+        # El aviso o error que Lumine mostraba antes pertenece a un contexto que se cierra: no debe
+        # reaparecer al salir. Remove escribe sus mensajes en su propio espacio, no en esta barra.
+        self.show_status("", StatusLevel.INFO)
         self._sync_layout()
 
     def _on_size_resolution(self) -> None:

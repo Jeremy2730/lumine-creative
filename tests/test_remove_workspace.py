@@ -705,13 +705,14 @@ def test_state_updates_reach_the_view_and_stop_after_closing(env):
     real = w.state_changed
     w.state_changed = lambda: (calls_seen.append(1), real())[1]
     interaction = env.design.interaction
-    assert interaction.begin() and calls_seen  # un cambio de estado llega a la vista
+    # Con el workspace abierto (R10) solo puede empezar la tarea de su propia herramienta.
+    assert interaction.begin("remove_background") and calls_seen  # un cambio de estado llega a la vista
     interaction.end()
     seen = len(calls_seen)
     assert seen >= 2
     env.remove.close()
     after_close = len(calls_seen)
-    interaction.begin()
+    interaction.begin("remove_background")
     interaction.end()
     assert len(calls_seen) == after_close  # dada de baja la suscripción: ya no llegan eventos
 

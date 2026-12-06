@@ -6,7 +6,7 @@ import pytest
 from PIL import Image
 
 from app.controllers.design_controller import DesignController, StatusLevel
-from app.interaction import Action, Scope
+from app.interaction import Action, AppState, Scope
 from app.services.processing_service import ProcessingService
 from app.services.task_runner import BackgroundTaskRunner
 from app.services.tool_registry import ToolRegistry
@@ -347,7 +347,8 @@ def test_design_commit_preview_returns_none_while_processing(env):
     opened(env)
     run_to_completion(env)
     result = env.remove.result
-    env.design.interaction.begin("sharpen")
+    # Con el workspace abierto solo la tarea de Remove puede estar en curso (R10): se simula esa.
+    assert env.design.interaction.begin("remove_background")
     assert env.design.commit_preview(result, "remove_background") is None
     env.design.interaction.end()
     assert revision(env) == 1
@@ -609,3 +610,84 @@ def test_the_existing_cancel_button_is_unchanged_by_request_close(env):
     run_to_completion(env)
     env.remove.cancel()  # Cancelar nunca pregunta, haya o no cambios pendientes
     assert env.remove.state is RemoveState.CLOSED and document_untouched(env) and lumine_free(env)
+
+
+# ---- R10: exclusividad central de TAREAS mientras Remove está abierto ----
+class _SubmitSpy:
+    """Cuenta los envíos al ejecutor en segundo plano (un envío = un trabajador iniciado)."""
+
+    def __init__(self, runner):
+        self.calls = 0
+        self._real = runner.submit
+        runner.submit = self
+
+    def __call__(self, *args, **kwargs):
+        self.calls += 1
+        return self._real(*args, **kwargs)
+
+
+def _foreign_attempts(env, tmp_path):
+    design = env.design
+    return {
+        "sharpen": design.sharpen,
+        "comic_effect": design.comic_effect,
+        "run_tool": lambda: design.run_tool("sharpen"),
+        "open_image": lambda: design.open_image(tmp_path / "otra.png"),
+        "save": design.save,
+    }
+
+
+@pytest.mark.parametrize("name", ["sharpen", "comic_effect", "run_tool", "open_image", "save"])
+def test_a_foreign_task_cannot_start_while_remove_is_open_and_nothing_changes(env, tmp_path, name):
+    opened(env)
+    spy = _SubmitSpy(env.design._runner)
+    interaction = env.design.interaction
+    seen = len(env.main.statuses)
+    _foreign_attempts(env, tmp_path)[name]()
+    pump_idle(env)
+    assert spy.calls == 0  # ningún trabajador en segundo plano
+    assert interaction.state is AppState.IDLE and interaction.workspace == "remove_background"
+    assert document_untouched(env)  # el documento, intacto
+    assert len(env.main.statuses) == seen + 1 and env.main.statuses[-1][1] is StatusLevel.WARNING  # se informa
+
+
+def pump_idle(env, seconds=0.05):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        env.design.process_pending()
+        time.sleep(0.003)
+
+
+def test_remove_still_runs_its_own_processing_with_the_central_guard(env):
+    opened(env)
+    spy = _SubmitSpy(env.design._runner)
+    run_to_completion(env)
+    assert spy.calls == 1 and env.remove.state is RemoveState.COMPLETED
+    assert env.design.interaction.workspace == "remove_background"
+    assert document_untouched(env)  # sin confirmar, el documento no cambia
+
+
+def test_a_foreign_task_is_rejected_while_remove_is_processing_and_remove_keeps_going(env, tmp_path):
+    opened(env)
+    spy = _SubmitSpy(env.design._runner)
+    env.op.started.clear()
+    assert env.remove.run()
+    assert env.op.started.wait(5)
+    env.design.sharpen()
+    env.design.open_image(tmp_path / "otra.png")
+    assert spy.calls == 1 and env.design.interaction.active_tool == "remove_background"
+    env.op.gate.set()
+    pump(env, lambda: env.remove.state is RemoveState.COMPLETED)
+    assert document_untouched(env)
+
+
+def test_tools_work_again_once_remove_is_closed(env):
+    opened(env)
+    env.design.sharpen()  # rechazada con Remove abierto
+    env.remove.cancel()
+    assert lumine_free(env)
+    interaction = env.design.interaction
+    assert interaction.begin("sharpen") and interaction.active_tool == "sharpen"
+    interaction.end()
+    assert interaction.begin(None)  # abrir/guardar también vuelven a poder empezar
+    interaction.end()

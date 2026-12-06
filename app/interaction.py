@@ -46,6 +46,8 @@ Notas:
       antes y ``can(action, Scope.TOOL)`` es siempre ``False``. Los botones
       propios de la ventana de la herramienta (Quitar fondo, Cancelar, Salir)
       no pasan por aquí: los decide el estado de su propia sesión.
+      ``begin(tool)`` aplica la misma exclusividad a las TAREAS: con un espacio
+      abierto solo empieza la de su propia herramienta (R10).
 """
 from __future__ import annotations
 
@@ -168,8 +170,15 @@ class InteractionState:
 
     # ---- transiciones ----
     def begin(self, tool: str | None = None) -> bool:
-        """IDLE/ERROR → PROCESSING. ``False`` (sin cambios) si ya se está procesando."""
+        """IDLE/ERROR → PROCESSING. ``False`` (sin cambios) si ya se está procesando.
+
+        Con un espacio de trabajo abierto solo puede empezar una tarea de SU herramienta (la propia
+        Remove procesa con ``tool == workspace``): cualquier otra, incluidas las que no son de una
+        herramienta (``tool=None``: abrir, guardar), se rechaza aquí, la única compuerta de tareas.
+        """
         if self.is_processing:
+            return False
+        if self._workspace is not None and tool != self._workspace:
             return False
         self._set(AppState.PROCESSING, tool)
         return True

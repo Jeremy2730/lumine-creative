@@ -313,6 +313,72 @@ def test_header_navigation_and_status_bar_are_hidden_while_remove_is_active_and_
     assert not view.winfo_exists()
 
 
+def test_entering_remove_clears_the_main_status_once_and_only_after_the_session_exists():
+    code = _method("_on_remove")
+    clears = [c for c in _calls(code, "show_status") if ast.unparse(c.func) == "self.show_status"]
+    assert [ast.unparse(c) for c in clears] == ["self.show_status('', StatusLevel.INFO)"]
+    text = ast.unparse(code)
+    assert text.index("= (session, view)") < text.index("self.show_status")
+    assert text.index("session.close()") < text.index("self.show_status")  # un fallo al construir no borra nada
+
+
+def main_status_text(env):
+    return env.win._status_panel._label.cget("text")
+
+
+@pytest.mark.parametrize("level", [StatusLevel.WARNING, StatusLevel.ERROR])
+def test_an_earlier_warning_or_error_does_not_come_back_after_cancelling_remove(app, level):
+    win = app.win
+    win.show_status("aviso anterior de Lumine", level)
+    win.update()
+    assert "aviso anterior" in main_status_text(app)  # partida: visible
+    open_remove(app)
+    pump(app, 0.1)
+    assert main_status_text(app) == ""  # al entrar se limpia
+    win._remove.cancel()
+    pump(app, 0.1)
+    assert shown(win._status_panel) and main_status_text(app) == "" and win._status_message_shown is False
+
+
+@pytest.mark.parametrize("level", [StatusLevel.WARNING, StatusLevel.ERROR])
+def test_an_earlier_warning_or_error_does_not_come_back_after_confirming_remove(app, level):
+    win = app.win
+    win.show_status("aviso anterior de Lumine", level)
+    view = open_remove(app)
+    finish_run(app)
+    view._ok_button.invoke()
+    pump(app, 0.1)
+    assert win._remove is None and len(app.design._service.snapshot().operations) == 1
+    assert "aviso anterior" not in main_status_text(app) and win._status_message_shown is False
+
+
+def test_the_messages_of_remove_go_to_its_own_space_and_never_to_the_main_status_bar(app):
+    win = app.win
+    view = open_remove(app)
+    pump(app, 0.1)
+    app.op.started.clear()
+    app.op.gate.clear()
+    win._remove.run()
+    assert app.op.started.wait(5)
+    # El controlador de Remove emite su propio texto de etapa (INFO: «Eliminando fondo…», que la vista
+    # muestra en blanco) cuando llega el progreso de RMBG; el último mensaje manda. Se espera a que ese
+    # progreso ya haya llegado para que no borre después los mensajes de la prueba.
+    pump_until(app, lambda: win._remove._last_progress_text is not None)
+    pump(app, 0.1)
+    win._remove.show_status("aviso propio de Remove", StatusLevel.WARNING)
+    assert "aviso propio" in view._message.cget("text")
+    win._remove.show_status("error propio de Remove", StatusLevel.ERROR)
+    pump(app, 0.1)
+    assert main_status_text(app) == "" and win._status_message_shown is False and not win._status_busy
+    assert "error propio" in view._message.cget("text")  # el último, en el espacio de Remove
+    app.op.gate.set()
+    pump_until(app, lambda: win._remove.state is RemoveState.COMPLETED)
+    assert main_status_text(app) == ""
+    win._remove.cancel()
+    pump(app, 0.1)
+    assert main_status_text(app) == ""  # ni siquiera tras salir
+
+
 def test_cancel_returns_to_the_editor_destroys_the_frame_and_keeps_the_document(app, monkeypatch):
     win = app.win
     spy = []
