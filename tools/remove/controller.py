@@ -67,6 +67,17 @@ Notas:
       ``can_ok``) y de ``DocumentState.has_unsaved_changes``: la pila difiere de la que había al abrir
       (crear, duplicar, eliminar, renombrar, ocultar/mostrar, ordenar). Seleccionar no cuenta.
       La X pide confirmación si hay un resultado sin confirmar O cambios de capas.
+    - MÁSCARA (M1; sin efecto visible): al llegar un resultado de RMBG correcto, la sesión crea y POSEE una
+      ``MaskDocument`` (``mask``): alfa del resultado de RMBG sobre el RGB del documento original. Nada la usa
+      todavía: no se compone, no sustituye los píxeles de «Sin fondo», no cambia OK ni Cancelar. Ciclo de vida:
+      no existe al abrir ni procesando ni en ERROR; se crea UNA vez, justo antes de pasar a COMPLETED; se suelta
+      al cerrar (OK, Cancelar, X, ``close``) y cuando un OK falla (el resultado ya no se ofrece). Si crearla
+      falla (resultado sin alfa, tamaños distintos, memoria...), la sesión NO falla: se registra el error y
+      sigue sin máscara (``mask`` es ``None``), exactamente como antes de M1; la capa «Sin fondo» y OK no
+      dependen de ella. Decisión pendiente para M2: qué hacer entonces (ver el informe de M1).
+      Semántica del alfa original (para M2, sin implementar aquí): ``MaskDocument`` toma solo el RGB del
+      original e ignora su alfa propio. Cuando se componga desde la máscara, el alfa efectivo deberá
+      combinarse con el del original ANTES de entregarlo a la máscara (propuesta: mínimo), sin tocar ``masks.py``.
 """
 from __future__ import annotations
 
@@ -75,6 +86,7 @@ from dataclasses import replace
 from enum import Enum
 from typing import Any, Callable, Protocol
 
+import numpy as np
 from PIL import Image
 
 from app.controllers.design_controller import DesignController, StatusLevel
@@ -84,6 +96,7 @@ from core.exceptions import DesignToolError
 from core.layers import RESULT_LAYER_NAME, LayerError, LayerEventKind, LayerStack
 from core.models import PreviewResult
 from core.progress import ProgressEvent
+from tools.remove.masks import MaskDocument
 
 logger = logging.getLogger(__name__)
 
@@ -146,6 +159,7 @@ class RemoveController:
         self._result_image: Image.Image | None = None  # píxeles del resultado dentro de la pila
         self._unsubscribe_layers: Callable[[], None] = lambda: None
         self._last_can_ok = False
+        self._mask: MaskDocument | None = None  # propiedad de la sesión; ver «MÁSCARA» en el docstring
 
     # ---- consulta ----
     @property
@@ -174,6 +188,12 @@ class RemoveController:
             and self._result is not None
             and self._has_visible_layer()
         )
+
+    @property
+    def mask(self) -> MaskDocument | None:
+        """Máscara de la sesión: solo existe con un resultado de RMBG correcto (COMPLETED) y mientras la sesión
+        siga abierta. ``None`` antes, en ERROR, tras cerrar o si no se pudo crear. Aún no se usa para componer."""
+        return self._mask
 
     @property
     def layers(self) -> LayersController | None:
@@ -360,6 +380,7 @@ class RemoveController:
         hidden_now = base_id is not None and not layers.stack.get(base_id).visible
         self._base_auto_hidden = base_id if base_was_visible and hidden_now else None
         self._result_image = layers.stack.active.image  # puede ser una conversión de ``preview.image``
+        self._create_mask(preview)  # nunca falla ni cambia el resultado visible (ver ``_create_mask``)
         self._set(RemoveState.COMPLETED)
         self._status(_MSG_DONE, StatusLevel.SUCCESS)
 
@@ -367,13 +388,44 @@ class RemoveController:
         # DesignController ya registró el error (log); aquí solo se refleja en la sesión.
         if self._state is RemoveState.CLOSED:
             return
+        self._release_mask()
         self._set(RemoveState.ERROR)
         self._status(_MSG_ERROR, StatusLevel.ERROR)
+
+    # ---- máscara ----
+    def _create_mask(self, preview: Any) -> None:
+        """Crea la máscara de la sesión a partir de un resultado de RMBG ya aceptado. No lanza nunca.
+
+        Una sola vez por sesión-resultado: si ya hay máscara (callback repetido) no se crea otra. Memoria: el
+        alfa se extrae del resultado (copia temporal que se libera al volver) y ``MaskDocument`` guarda su propia
+        copia del alfa y del RGB del original (la independencia es parte de su contrato, no se comparte con el
+        documento ni con las capas); aquí no se conserva ninguna referencia a los arrays temporales.
+        """
+        if self._mask is not None:
+            logger.warning("Resultado repetido en Remove: ya hay una máscara, no se crea otra")
+            return
+        original = self._original
+        if original is None:  # no debería ocurrir: la sesión abierta conserva el original
+            logger.error("Remove: sin imagen original para crear la máscara")
+            return
+        try:
+            image = preview.image
+            if "A" not in image.getbands():
+                raise ValueError(f"el resultado de RMBG no tiene canal alfa (modo {image.mode})")
+            alpha = np.asarray(image.getchannel("A"))
+            self._mask = MaskDocument.from_alpha(original, alpha)
+        except Exception:  # noqa: BLE001 - la máscara aún no es visible: Remove sigue funcionando sin ella
+            self._mask = None
+            logger.exception("No se pudo crear la máscara de Remove; la sesión continúa sin ella")
+
+    def _release_mask(self) -> None:
+        self._mask = None
 
     # ---- internos ----
     def _commit_failed(self, exc: Exception) -> None:
         message = exc.display_message(_MSG_COMMIT_ERROR) if isinstance(exc, DesignToolError) else _MSG_COMMIT_ERROR
         self._result = None  # un resultado que no se pudo aplicar no se vuelve a ofrecer
+        self._release_mask()
         self._discard_result_layers()  # retira solo el resultado y entrega al visor la composición real
         self._set(RemoveState.ERROR)
         self._status(message, StatusLevel.ERROR)
@@ -389,6 +441,7 @@ class RemoveController:
         self._state = RemoveState.CLOSED
         self._result = None
         self._original = None
+        self._release_mask()
         self._release_layers()  # la memoria de la sesión (capas, resultado) se libera al cerrar
         try:
             if view is not None:
