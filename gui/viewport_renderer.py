@@ -44,6 +44,22 @@ Notas:
       Las celdas tienen un tamaño constante en pantalla (no crecen con el
       zoom) y el patrón se ancla a la posición de la imagen en el viewport,
       de modo que acompaña al paneo. Las dos tonalidades son neutras.
+    - Contenido que cambia EN SITIO (invalidación, ``invalidate``): ``set_image`` con la misma
+      instancia no invalida nada, así que quien modifica los píxeles de la imagen que se muestra
+      debe avisar con ``invalidate(region)`` (rectángulo ``(x0, y0, x1, y1)`` en píxeles de la
+      imagen, extremo exclusivo, como ``Image.crop``) o ``invalidate()`` (global, región
+      desconocida). Cada invalidación efectiva descarta el último resultado y sube
+      ``content_revision``; el siguiente ``render`` lee los píxeles nuevos. Una invalidación sin
+      efecto real (rectángulo vacío o fuera de la imagen, o de otra imagen) no hace nada y
+      devuelve ``False``. A zoom < 1 el nivel reducido que se usa queda al día así: el
+      rectángulo se acumula por nivel y se aplica SOLO cuando ese nivel se necesita (varias
+      invalidaciones antes de un render cuestan una sola actualización), recalculando solo la
+      región afectada con la misma reducción (``reduce`` por bloques alineados, sobre el nivel
+      padre ya actualizado) que construyó el nivel, de modo que el resultado es idéntico al de
+      reconstruirlo entero. Si la región es mayor que la mitad de la imagen o el nivel no
+      concuerda con su padre, se rehace el nivel entero: la corrección va antes que la
+      velocidad. No hay copias de imagen completa: la actualización parcial solo reserva el
+      parche.
     - Un solo hilo: el renderizado ocurre en el hilo de la interfaz y no
       introduce concurrencia. Las optimizaciones de render más agresivas
       (baja calidad durante la interacción, niveles en segundo plano) se
@@ -65,6 +81,9 @@ CHECKER_LIGHT = (242, 242, 242, 255)
 CHECKER_DARK = (204, 204, 204, 255)
 
 _INTEGER_TOLERANCE = 1e-6  # para decidir si un recorte cae en coordenadas enteras
+_PARTIAL_MAX_FRACTION = 0.5  # una región mayor que esta fracción de la imagen se invalida entera
+
+Region = tuple[int, int, int, int]  # (x0, y0, x1, y1), extremo exclusivo, en píxeles de la imagen
 
 
 @dataclass(frozen=True)
@@ -74,6 +93,49 @@ class RenderedView:
     image: Image.Image
     x: int
     y: int
+
+
+def _parse_region(region) -> tuple[float, float, float, float]:
+    """Valida que ``region`` sea ``(x0, y0, x1, y1)`` (4 números finitos, ``x1 >= x0``, ``y1 >= y0``).
+
+    Una región mal formada es un error de quien llama, no «sin cambios»: lanza ``ValueError``.
+    """
+    try:
+        values = tuple(region)
+    except TypeError:
+        raise ValueError(f"region debe ser (x0, y0, x1, y1), recibido {region!r}.") from None
+    if len(values) != 4 or any(
+        isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in values
+    ):
+        raise ValueError(f"region debe ser (x0, y0, x1, y1) con números finitos, recibido {region!r}.")
+    if values[2] < values[0] or values[3] < values[1]:
+        raise ValueError(f"region invertida {region!r}: se esperaba x1 >= x0 e y1 >= y0.")
+    return values
+
+
+def _clip_region(values, width: int, height: int) -> Region | None:
+    """Enteros (redondeo HACIA FUERA) acotados a la imagen; ``None`` si queda vacía.
+
+    La vacuidad se decide con los valores ORIGINALES: un rectángulo sin área (un punto, una línea) es
+    «sin cambios» aunque el redondeo hacia fuera le diera un píxel.
+    """
+    if values[2] <= values[0] or values[3] <= values[1]:
+        return None
+    x0, y0 = max(0, math.floor(values[0])), max(0, math.floor(values[1]))
+    x1, y1 = min(width, math.ceil(values[2])), min(height, math.ceil(values[3]))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return x0, y0, x1, y1
+
+
+def _ceil_div(a: int, b: int) -> int:
+    return -(-a // b)
+
+
+def _union(a: Region | None, b: Region) -> Region:
+    if a is None:
+        return b
+    return min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])
 
 
 def _resample_for(zoom: float) -> Image.Resampling:
@@ -86,6 +148,9 @@ class ViewportRenderer:
     def __init__(self) -> None:
         self._source: Image.Image | None = None
         self._levels: dict[int, Image.Image] = {}
+        self._level_parent: dict[int, int] = {}  # factor -> factor del nivel del que se derivó
+        self._dirty: dict[int, Region] = {}  # factor -> región (píxeles de la imagen) pendiente de aplicar
+        self._revision = 0
         self._last_key: tuple | None = None
         self._last_view: RenderedView | None = None
         self._checker = False
@@ -115,14 +180,46 @@ class ViewportRenderer:
         """Factores de reducción construidos hasta ahora (1 = la imagen original)."""
         return tuple(sorted(self._levels))
 
+    @property
+    def content_revision(self) -> int:
+        """Sube con cada cambio efectivo de lo que se dibuja: otra imagen o una invalidación."""
+        return self._revision
+
     def set_image(self, image: Image.Image) -> None:
-        """Establece la imagen a dibujar. La misma imagen no invalida nada; otra, sí."""
+        """Establece la imagen a dibujar. La misma imagen no invalida nada (ver ``invalidate``); otra, sí."""
         if image is self._source:
             return
         self._source = image
-        self._levels = {1: image}
-        self._last_key = None
-        self._last_view = None
+        self._drop_derived()
+
+    def invalidate(self, region: Region | None = None, *, image: Image.Image | None = None) -> bool:
+        """Avisa de que los píxeles de la imagen mostrada cambiaron EN SITIO.
+
+        ``region``: rectángulo ``(x0, y0, x1, y1)`` (extremo exclusivo, píxeles de la imagen; los
+        decimales se redondean hacia fuera y se acota a la imagen) o ``None`` si no se conoce
+        (invalidación global). ``image``: la imagen que cambió; si no es la que se muestra ahora
+        (aviso tardío de otra imagen) se ignora. Devuelve ``True`` si hubo un cambio efectivo
+        (el siguiente ``render`` reflejará los píxeles nuevos) y ``False`` si no había nada que
+        hacer: sin imagen, otra imagen, o región vacía / fuera de la imagen. No copia la imagen.
+        """
+        values = _parse_region(region) if region is not None else None  # mal formada: falla siempre
+        source = self._source
+        if source is None or (image is not None and image is not source):
+            return False
+        if values is not None:
+            rect = _clip_region(values, source.width, source.height)
+            if rect is None:
+                return False  # fuera de la imagen o vacía: nada cambió de lo que se ve
+            area = (rect[2] - rect[0]) * (rect[3] - rect[1])
+            if area <= _PARTIAL_MAX_FRACTION * source.width * source.height:
+                for factor in self._levels:
+                    if factor > 1:
+                        self._dirty[factor] = _union(self._dirty.get(factor), rect)
+                self._forget_last()
+                self._revision += 1
+                return True
+        self._drop_derived()  # global, o región demasiado grande para compensar el parcheo
+        return True
 
     def render(self, model: ViewportModel) -> RenderedView | None:
         """Píxeles del estado actual del modelo; ``None`` si no hay imagen o nada que pintar."""
@@ -173,13 +270,50 @@ class ViewportRenderer:
             factor //= 2
         return max(1, factor)
 
+    def _forget_last(self) -> None:
+        self._last_key = None
+        self._last_view = None
+
+    def _drop_derived(self) -> None:
+        """Descarta niveles, regiones pendientes y último resultado (otra imagen / invalidación global)."""
+        self._levels = {1: self._source} if self._source is not None else {}
+        self._level_parent = {}
+        self._dirty = {}
+        self._forget_last()
+        self._revision += 1
+
     def _level(self, factor: int) -> Image.Image:
         level = self._levels.get(factor)
-        if level is not None:
+        if level is None:
+            base_factor = max(f for f in self._levels if f < factor)  # el 1 siempre existe
+            parent = self._level(base_factor)  # el padre, ya al día
+            level = parent.reduce(factor // base_factor)
+            self._levels[factor] = level
+            self._level_parent[factor] = base_factor
+            self._dirty.pop(factor, None)
             return level
-        base_factor = max(f for f in self._levels if f < factor)  # el 1 siempre existe
-        level = self._levels[base_factor].reduce(factor // base_factor)
-        self._levels[factor] = level
+        if factor in self._dirty:
+            level = self._refresh_level(factor, level)
+        return level
+
+    def _refresh_level(self, factor: int, level: Image.Image) -> Image.Image:
+        """Aplica la región pendiente de un nivel: solo se recalcula esa región (alineada a bloques)."""
+        rect = self._dirty.pop(factor)
+        base = self._level_parent[factor]
+        parent = self._level(base)  # primero el padre: de él se vuelve a derivar
+        step = factor // base
+        expected = (-(-parent.width // step), -(-parent.height // step))
+        if level.size != expected or level.mode != parent.mode:
+            level = parent.reduce(step)  # no concuerda con su padre: se rehace entero
+            self._levels[factor] = level
+            return level
+        # región de la imagen -> píxeles del padre (cada uno cubre ``base`` píxeles) -> alineada a bloques de
+        # ``step`` (los extremos derecho/inferior pueden ser el borde del padre, que no es múltiplo)
+        x0, y0 = rect[0] // base // step * step, rect[1] // base // step * step
+        x1 = min(_ceil_div(_ceil_div(rect[2], base), step) * step, parent.width)
+        y1 = min(_ceil_div(_ceil_div(rect[3], base), step) * step, parent.height)
+        patch = parent.crop((x0, y0, x1, y1)).reduce(step)  # recorta ANTES: no convierte la imagen entera
+        level.paste(patch, (x0 // step, y0 // step))
         return level
 
     def _checker_phase(self, model: ViewportModel, area) -> tuple[int, int]:

@@ -56,6 +56,10 @@ Notas:
       decide cuál de los dos casos es.
     - Es solo visualización: ``show()`` guarda una REFERENCIA a la imagen
       (no una copia) y nunca la modifica; el renderizador solo la lee.
+    - Si quien llama modifica los píxeles de la imagen mostrada EN SITIO (sin crear otra
+      instancia), ``show()`` / ``redraw()`` con la misma instancia NO bastan para verlo: debe
+      avisar con ``invalidate_image(region)`` (o ``invalidate_image()`` si no conoce la región).
+      El aviso se agrupa con el resto de repintados (un único ``after`` de ``_FRAME_MS``).
     - El viewport se mide en píxeles reales del canvas. Antes, con
       ``CTkLabel`` + ``CTkImage``, el espacio disponible (píxeles reales) se
       entregaba a CustomTkinter como tamaño lógico y este lo volvía a
@@ -256,9 +260,28 @@ class ImagePanel(ctk.CTkFrame):
             self.redraw()
 
     def redraw(self) -> None:
-        """Vuelve a pintar ahora el estado actual del modelo."""
+        """Vuelve a pintar ahora el estado actual del modelo.
+
+        No relee píxeles que cambiaron en sitio: para eso, ``invalidate_image`` (ver las notas).
+        """
         self._cancel_pending_render()
         self._render()
+
+    def invalidate_image(self, region=None, *, image: Image.Image | None = None) -> bool:
+        """Avisa de que los píxeles de la imagen mostrada cambiaron EN SITIO y pide un repintado agrupado.
+
+        ``region``: ``(x0, y0, x1, y1)`` en píxeles de la imagen (extremo exclusivo) o ``None`` si no
+        se conoce (invalidación global). ``image``: la imagen que cambió; si ya no es la mostrada, se
+        ignora. Devuelve ``True`` si hubo un cambio efectivo (y por tanto se pidió un repintado) y
+        ``False`` si no había nada que hacer (sin imagen, panel destruido, región vacía / fuera de la
+        imagen o imagen distinta): no se programa ningún trabajo. No copia ni modifica la imagen.
+        """
+        if self._destroyed or self._model is None:
+            return False
+        if not self._renderer.invalidate(region, image=image):
+            return False
+        self._request_render()
+        return True
 
     # Acciones de los controles (también útiles desde fuera). Solo cambian el modelo.
     def zoom_in(self) -> None:
@@ -363,15 +386,23 @@ class ImagePanel(ctk.CTkFrame):
         return self._canvas.winfo_width(), self._canvas.winfo_height()
 
     def _cancel_pending_render(self) -> None:
-        if self._resize_job is not None:
-            self.after_cancel(self._resize_job)
-            self._resize_job = None
-        self._cancel_frame_job()
+        job, self._resize_job = self._resize_job, None
+        self._cancel_after(job)
+        self._cancel_frame_job()  # se intenta aunque la cancelación anterior haya fallado
 
     def _cancel_frame_job(self) -> None:
-        if self._frame_job is not None:
-            self.after_cancel(self._frame_job)
-            self._frame_job = None
+        job, self._frame_job = self._frame_job, None
+        self._cancel_after(job)
+
+    def _cancel_after(self, job: str | None) -> None:
+        """Cancela un ``after`` pendiente. Si Tcl ya no puede (intérprete destruido) el callback no
+        volverá a ejecutarse de todos modos; solo se tolera ``TclError``: cualquier otro error se propaga."""
+        if job is None:
+            return
+        try:
+            self.after_cancel(job)
+        except tk.TclError:
+            pass
 
     def _on_configure(self, _event) -> None:
         if self._destroyed:
